@@ -1,6 +1,10 @@
 # Source provenance and publication status
 
-Independent experimental developer preview.
+Historical experimental development snapshot. The independent media stack
+is discontinued; use current Aurora for supported features. See the
+[focused roadmap](../ROADMAP.md) before using any historical patches.
+The recipes and patch application instructions below describe the old
+baseline only, not a recommended installation.
 Not an official Omarchy, Aurora or Asahi release.
 
 ## Kernel

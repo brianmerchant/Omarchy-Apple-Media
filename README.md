@@ -1,69 +1,45 @@
 # Omarchy Apple Media
 
-Experimental native Linux media acceleration for the Apple M1 family,
-developed and tested on a 2021 MacBook Pro with M1 Max.
-The goal is to expose the M1-family media hardware's capabilities under Linux,
-using hardware-verified macOS behavior as a reference.
+Experimental HEVC hardware acceleration research for the Apple M1 family,
+tested on a 2021 MacBook Pro with M1 Max.
 
-## Verified results
+This repository preserves two experimental capabilities not exposed by the
+reviewed Aurora driver as of December 15, 2026. It is not a separate Linux
+media distribution or a replacement for Aurora.
 
-- H.264 10-bit 4:2:2 hardware decoding through VAAPI.
-- HEVC 10-bit 4:2:2 hardware decoding through VAAPI.
-- HEVC 8-bit 4:4:4 hardware decoding.
-- Native P210 surfaces and DMA-BUF integration.
-- Dual-engine ProRes and Motion JPEG encoding.
-- Apple GPU and media-engine monitoring in btop.
-- DDC/CI external monitor control.
+## Research results
 
-## Measured performance
+| Capability | M1 Max validation |
+|---|---|
+| HEVC Main 4:2:2 10 hardware encoding | Both encoders, through 4K; 824/824 synthetic pattern frames validated |
+| HEVC 8-bit 4:4:4 hardware decoding | Bit-exact validation through 4K |
 
-| Workload | Result |
-|---|---:|
-| 4K H.264 10-bit 4:2:2 hardware decode and download | 170.4 FPS |
-| Decode CPU time reduction | 93.7% |
-| Real-world 4K60 H.264 pixel validation | 480/480 bit-exact |
-| 4K H.264 to hardware ProRes | 162.4 FPS |
-| Dual-engine MJPEG encoding | 195.47 FPS |
+The encoder achieved 62.16 FPS aggregate on two independent 4K synthetic
+streams. The encoder work is preserved in [draft PR #1](https://github.com/brianmerchant/Omarchy-Apple-Media/pull/1)
+and its [hardware validation record](https://github.com/brianmerchant/Omarchy-Apple-Media/blob/73df924a9900d2df5d74806edb69dd0fb950d360/docs/AVE422-hardware-validation.md).
+The decoder work is preserved in the historical kernel media series and
+[VA-API patch](patches/libva/0001-hevc444.patch).
+Neither is a production-ready feature.
 
-## Development status
+## Project status
 
-Experimental developer preview, not a production release.
+The independent media-stack development effort is discontinued.
+Use the current [Aurora kernel](https://github.com/aurora-silicon/linux)
+for its supported functionality. Existing patches, packages, experiments
+and benchmarks are retained as historical development evidence, not current
+installation instructions. No broad macOS capability audit is required.
 
-M1 Max (T6001) is the primary development and validated test platform.
-M1, M1 Pro and M1 Ultra are compatibility targets only; they require
-independent hardware validation. M2 and newer are outside this project's
-current development scope. Existing upstream support is not intentionally removed.
+Any further development is limited to confirmed upstream gaps, beginning
+with HEVC422 integration if needed. M1 Max is the only locally validated
+platform. Other M1-family models are not qualified.
 
-Kernel buffer-safety review, clean package reproduction,
-broader codec compatibility and upstream integration remain open.
-
-Experimental HEVC Main 4:2:2 10 encoding is hardware-validated on M1 Max
-in [draft PR #1](https://github.com/brianmerchant/Omarchy-Apple-Media/pull/1),
-not yet merged into main. Both physical encoders passed synthetic 4K tests
-(824 full-pattern frames across the qualification suite; 62.16 FPS aggregate
-for two independent 4K streams). FFmpeg integration and real-footage
-qualification are pending. H.264 4:2:2 encoding capability is unconfirmed.
+- [Upstream comparison and focused roadmap](ROADMAP.md)
+- [Historical benchmarks](benchmarks/M1-Max.md)
+- [Source provenance](docs/SOURCE-STATUS.md)
 
 ## Attribution
 
-This project builds on Linux, Aurora, Asahi Linux, FFmpeg,
+This independent project builds on Linux, Aurora, Asahi Linux, FFmpeg,
 libva-v4l2_request, btop and their respective contributors.
-
-Component patches retain their applicable upstream licenses.
+Original authorship and applicable component licenses are preserved.
 This project uses AI-assisted development.
-
-This is an independent project and is not an official
-Omarchy, Aurora or Asahi Linux release.
-
-## Validation
-
-See [M1 Max benchmarks](benchmarks/M1-Max.md).
-
-## Development documentation
-
-- [Source provenance and limitations](docs/SOURCE-STATUS.md)
-- [Development roadmap](ROADMAP.md)
-- [M1 media capability audit](docs/M1-capability-audit.md)
-
-This is an experimental source preview, not an
-installation-ready production kernel release.

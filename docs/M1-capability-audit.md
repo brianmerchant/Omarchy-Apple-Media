@@ -1,4 +1,8 @@
-# M1 media capability audit
+# M1 media capability audit (historical)
+
+**Deferred:** This is a historical candidate inventory, not an active task.
+See [the focused roadmap](../ROADMAP.md) for the upstream comparison.
+No comprehensive macOS test run is requested.
 
 Status: planning and existing evidence inventory, not a completed hardware
 capability report. Primary hardware: M1 Max (T6001). Other M1-family SoCs

@@ -1,0 +1,144 @@
+diff --git a/drivers/media/platform/apple/ave/ave-sess.c b/drivers/media/platform/apple/ave/ave-sess.c
+index 2a91733..d133bba 100644
+--- a/drivers/media/platform/apple/ave/ave-sess.c
++++ b/drivers/media/platform/apple/ave/ave-sess.c
+@@ -333,6 +333,10 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
+ 	unsigned int n = 0;
+ 	int ret = 0;
+ 
++	/* P210 input geometry is not sufficient to qualify reconstruction. */
++	if (p->chroma_422)
++		return -EOPNOTSUPP;
++
+ 	r = kcalloc(AVE_MAX_BUF_REQS, sizeof(*r), GFP_KERNEL);
+ 	if (!r)
+ 		return -ENOMEM;
+diff --git a/drivers/media/platform/apple/ave/ave-writer.c b/drivers/media/platform/apple/ave/ave-writer.c
+index 6d8b3bb..085af74 100644
+--- a/drivers/media/platform/apple/ave/ave-writer.c
++++ b/drivers/media/platform/apple/ave/ave-writer.c
+@@ -187,13 +187,38 @@ static int ave_6070_check_buf(const struct ave_buf *b)
+ 	return b->dma && IS_ALIGNED(b->dma, SZ_16K) ? 0 : -EINVAL;
+ }
+ 
++/*
++ * All 6070 reconstruction selections use the same four-region layout.
++ * Validate both the logical size and the actual DMA extent before publishing
++ * addresses. This is a 4:2:0 check, not a qualification of 4:2:2 firmware.
++ */
++static int ave_6070_check_recon(const struct ave_session *sess)
++{
++	const struct ave_params *p = &sess->p;
++	struct ave_6070_avc_recon_layout recon;
++
++	if (p->chroma_422)
++		return -EOPNOTSUPP;
++	if (!p->refs || p->refs > AVE_MAX_REFS)
++		return -EINVAL;
++	recon = ave_6070_recon_layout(p->width, p->height, p->bit_depth);
++	for (unsigned int i = 0; i < p->refs; i++) {
++		const struct ave_buf *b = &sess->ref_a[i];
++
++		if (ave_6070_check_buf(b) || b->size < recon.bytes ||
++		    b->alloc < recon.bytes)
++			return -EINVAL;
++	}
++	return 0;
++}
++
+ static int ave_start_validate_6070(const struct ave_session *sess)
+ {
+ 	const struct ave_params *p = &sess->p;
+ 	bool hevc = p->codec == AVE_CODEC_HEVC;
+ 	unsigned int tiles = hevc ? 4 : AVE_6070_AVC_ENTROPY_TILES;
+ 
+-	if (ave_6070_check_buf(&sess->hdr))
++	if (ave_6070_check_recon(sess) || ave_6070_check_buf(&sess->hdr))
+ 		return -EINVAL;
+ 	if (ave_6070_check_buf(&sess->client_mem) ||
+ 	    sess->client_mem.size != AVE_6070_CLIENT_MEM_BYTES)
+@@ -1086,7 +1111,7 @@ int ave_build_start(struct ave_ctx *ctx, u8 *cmd, size_t len)
+ 	const struct ave_params *p = &sess->p;
+ 	const struct ave_fw_layout *fw = ave->layout;
+ 
+-	if (!fw->encode_ready)
++	if (!fw->encode_ready || p->chroma_422)
+ 		return -EOPNOTSUPP;
+ 	if (len != fw->bytes[p->codec - 1][AVE_IMAGE_START] || !p->refs ||
+ 	    p->refs > AVE_MAX_REFS || !p->slots || p->slots > fw->max_slots)
+@@ -1123,7 +1148,7 @@ int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
+ 	dma_addr_t y = input;
+ 	u64 pts;
+ 
+-	if (!fw->encode_ready)
++	if (!fw->encode_ready || p->chroma_422)
+ 		return -EOPNOTSUPP;
+ 	if (len != fw->bytes[p->codec - 1][AVE_IMAGE_PROCESS] ||
+ 	    slot >= p->slots || p->slots > fw->max_slots)
+@@ -1133,7 +1158,8 @@ int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
+ 		return -EOPNOTSUPP;
+ 	s = &sess->slot[slot];
+ 	if (fw->kind == AVE_LAYOUT_6070 &&
+-	    (!IS_ALIGNED(input, SZ_16K) || ave_6070_check_buf(&s->coded) ||
++	    (ave_6070_check_recon(sess) || !IS_ALIGNED(input, SZ_16K) ||
++	     ave_6070_check_buf(&s->coded) ||
+ 	     ave_6070_check_buf(&s->meta) || ave_6070_check_buf(&s->aux) ||
+ 	     (l->retained_count && !sess->codec_state)))
+ 		return -EINVAL;
+diff --git a/drivers/media/platform/apple/ave/tests/test.c b/drivers/media/platform/apple/ave/tests/test.c
+index 529cb60..b8dc1a2 100644
+--- a/drivers/media/platform/apple/ave/tests/test.c
++++ b/drivers/media/platform/apple/ave/tests/test.c
+@@ -258,6 +258,52 @@ int main(int argc, char **argv)
+ 	struct ave_session session = {};
+ 	struct ave_ctx ctx = { .ave = &dev, .sess = &session };
+ 
++#ifndef TEST_BASELINE
++	if (argc > 1 && !strcmp(argv[1], "--ave422-guard")) {
++		dev.layout = &ave_layout_6070_11_1;
++		params(&session.p, AVE_CODEC_HEVC, 640, 480);
++		session.p.bit_depth = 10;
++		session.p.chroma_422 = true;
++		size_t slen = dev.layout->bytes[1][AVE_IMAGE_START];
++		size_t plen = dev.layout->bytes[1][AVE_IMAGE_PROCESS];
++		size_t guard_len = max(slen, plen);
++		u8 *guard_wire = malloc(guard_len);
++
++		assert(guard_wire);
++		memset(guard_wire, 0xa5, guard_len);
++		assert(ave_sess_alloc(&dev, &session) == -EOPNOTSUPP);
++		assert(alloc_count == 0);
++		assert(ave_build_start(&ctx, guard_wire, slen) == -EOPNOTSUPP);
++		assert(ave_build_process(&ctx, guard_wire, plen, 0, 0x10012340000ULL,
++					 session.p.bitrate, false, false) == -EOPNOTSUPP);
++		for (size_t i = 0; i < guard_len; i++)
++			assert(guard_wire[i] == 0xa5);
++		assert(submissions == 0);
++		session.p.chroma_422 = false;
++		assert(ave_sess_alloc(&dev, &session) == 0);
++		assert(ave_6070_check_recon(&session) == 0);
++		size_t size = session.ref_a[0].size;
++		size_t alloc = session.ref_a[0].alloc;
++		session.ref_a[0].size = 1;
++		assert(ave_build_start(&ctx, guard_wire, slen) == -EINVAL);
++		assert(ave_build_process(&ctx, guard_wire, plen, 0, 0x10012340000ULL,
++					 session.p.bitrate, false, false) == -EINVAL);
++		session.ref_a[0].size = size;
++		session.ref_a[0].alloc = 1;
++		assert(ave_build_start(&ctx, guard_wire, slen) == -EINVAL);
++		assert(ave_build_process(&ctx, guard_wire, plen, 0, 0x10012340000ULL,
++					 session.p.bitrate, false, false) == -EINVAL);
++		session.ref_a[0].alloc = alloc;
++		assert(ave_6070_check_recon(&session) == 0);
++		assert(ave_build_start(&ctx, guard_wire, slen) == 0);
++		free(guard_wire);
++		ave_sess_free_bufs(&dev, &session);
++		assert(alloc_count == free_count);
++		puts("ok: 4:2:2 rejected before allocation or command writes; short reconstruction buffers rejected");
++		return 0;
++	}
++#endif
++
+ 	if (argc > 1 && !strcmp(argv[1], "--matrix")) {
+ 		/* Byte-for-byte regression input, including addresses and headers. */
+ 		static const u32 geometry[][2] = {

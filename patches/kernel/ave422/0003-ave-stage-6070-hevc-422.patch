@@ -1,0 +1,458 @@
+diff --git a/drivers/media/platform/apple/ave/ave-abi-test.c b/drivers/media/platform/apple/ave/ave-abi-test.c
+index 847f031..2c9c871 100644
+--- a/drivers/media/platform/apple/ave/ave-abi-test.c
++++ b/drivers/media/platform/apple/ave/ave-abi-test.c
+@@ -1055,7 +1055,7 @@ static void ave_6070_hevc_contract(struct kunit *test)
+ 	ave_test_6070_session(test, ave, ctx, sess, AVE_CODEC_HEVC, 1920, 1080);
+ 	sl = &ave->layout->start[AVE_CODEC_HEVC - 1];
+ 	pl = &ave->layout->process[AVE_CODEC_HEVC - 1];
+-	recon = ave_6070_recon_layout(1920, 1080, 8);
++	recon = ave_6070_recon_layout(1920, 1080, 8, false);
+ 	KUNIT_ASSERT_EQ(test, ave_build_start(ctx, start, 0x32dc8), 0);
+ 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->hevc_input_format),
+ 			16U);
+@@ -1808,7 +1808,7 @@ static void ave_6070_hevc_main10(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, start[sl->pixel_packing], 1U);
+ 	KUNIT_EXPECT_EQ(test, (s32)get_unaligned_le32(start + sl->min_qp), -12);
+ 
+-	recon = ave_6070_recon_layout(1920, 1080, 10);
++	recon = ave_6070_recon_layout(1920, 1080, 10, false);
+ 	KUNIT_EXPECT_EQ(test, get_unaligned_le64(start + sl->recon.address),
+ 			sess->ref_a[0].dma + recon.luma_data_offset);
+ 	KUNIT_EXPECT_EQ(test, get_unaligned_le64(start + sl->recon.address + 8),
+diff --git a/drivers/media/platform/apple/ave/ave-sess.c b/drivers/media/platform/apple/ave/ave-sess.c
+index d133bba..7beb4ff 100644
+--- a/drivers/media/platform/apple/ave/ave-sess.c
++++ b/drivers/media/platform/apple/ave/ave-sess.c
+@@ -252,8 +252,11 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
+ 	p->coded_cap = ALIGN(3 * (p->codec == AVE_CODEC_HEVC ? ALIGN(p->width, 32) :
+ 							       ALIGN(p->width, 16)) *
+ 			     ALIGN(p->height, 16) / 2, SZ_16K);
+-	/* 10-bit sessions get a quarter more, as macOS sizes them. */
+-	if (p->bit_depth == 10)
++	/* The 4:2:2 base includes the Main 4:2:2 10 depth adjustment. */
++	if (ctx->ave->layout->kind == AVE_LAYOUT_6070 && p->chroma_422)
++		p->coded_cap = ALIGN(ave_6070_hevc_422_coded_base(p->width,
++								p->height), SZ_16K);
++	else if (p->bit_depth == 10)
+ 		p->coded_cap = ALIGN(p->coded_cap * 5 / 4, SZ_16K);
+ 	/* Constant quality can exceed the bit-rate modes' frame size; macOS sizes up to 2x. */
+ 	if (p->rc_mode == AVE_RC_CQ)
+@@ -333,7 +336,7 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
+ 	unsigned int n = 0;
+ 	int ret = 0;
+ 
+-	/* P210 input geometry is not sufficient to qualify reconstruction. */
++	/* 4:2:2 input and working buffers still need runtime qualification. */
+ 	if (p->chroma_422)
+ 		return -EOPNOTSUPP;
+ 
+@@ -358,7 +361,7 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
+ 	}
+ 
+ 	if (fw6070) {
+-		ref_a = ave_6070_recon_layout(w, h, p->bit_depth).bytes;
++		ref_a = ave_6070_recon_layout(w, h, p->bit_depth, p->chroma_422).bytes;
+ 	} else {
+ 		ref_a = ALIGN(w, 32) * ALIGN(h + 16, 32);
+ 		if (p->bit_depth == 10)
+@@ -370,7 +373,9 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
+ 	ref_d = fw6070 ? ave_6070_lowres_result_size(w, h) :
+ 			   ALIGN(hevc ? 64 * w32 * h32 : 128 * p->mbs, SZ_16K);
+ 	if (fw6070) {
+-		tile = ave_6070_entropy_channel_size(w, h, hevc);
++		tile = hevc ? ave_6070_hevc_entropy_size(w, h, p->bit_depth,
++							p->chroma_422) :
++			      ave_6070_avc_entropy_size(w, h);
+ 		row_a = ave_6070_src_neighbor_info_size(w, h, hevc);
+ 		row_b = ave_6070_src_neighbor_pixel_size(w, h, hevc);
+ 	} else {
+@@ -382,7 +387,7 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
+ 			row_a = ALIGN(256 * w16, SZ_16K);
+ 		row_b = ALIGN(hevc ? 768 * w32 : 1024 * w16, SZ_16K);
+ 	}
+-	if (p->bit_depth == 10)
++	if (p->bit_depth == 10 && !(fw6070 && hevc))
+ 		tile *= 2;
+ 
+ 	ave_req(r, &n, &sess->hdr, fw->hdr_bytes, 0, nomap);
+diff --git a/drivers/media/platform/apple/ave/ave-sizes-test.c b/drivers/media/platform/apple/ave/ave-sizes-test.c
+index 8bd1406..5510d85 100644
+--- a/drivers/media/platform/apple/ave/ave-sizes-test.c
++++ b/drivers/media/platform/apple/ave/ave-sizes-test.c
+@@ -68,7 +68,7 @@ static void ave_6070_working_sizes_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, recon.chroma_data, 0x3fc000U);
+ 	KUNIT_EXPECT_EQ(test, recon.luma_metadata, 0x80000U);
+ 	KUNIT_EXPECT_EQ(test, recon.bytes, 0xc94000U);
+-	recon = ave_6070_recon_layout(1920, 1080, 10);
++	recon = ave_6070_recon_layout(1920, 1080, 10, false);
+ 	KUNIT_EXPECT_EQ(test, recon.luma_data, 0x290400U);
+ 	KUNIT_EXPECT_EQ(test, recon.chroma_data, 0x148200U);
+ 	KUNIT_EXPECT_EQ(test, recon.bytes, 0x400600U);
+@@ -90,14 +90,11 @@ static void ave_6070_working_sizes_test(struct kunit *test)
+ 			ave_6070_src_neighbor_data_channel_size(1920, true), 0x100U);
+ 	KUNIT_EXPECT_EQ(test, ave_6070_src_neighbor_data_size(1920, false), 0x4000U);
+ 	KUNIT_EXPECT_EQ(test, ave_6070_src_neighbor_fw_size(1920, false), 0x4000U);
+-	KUNIT_EXPECT_EQ(test, ave_6070_entropy_channel_size(1920, 1080, false),
+-			0x1fe000U);
+-	KUNIT_EXPECT_EQ(test, ave_6070_entropy_channel_size(1920, 1080, true),
+-			0x23dc00U);
+-	KUNIT_EXPECT_EQ(test, ave_6070_entropy_aux_size(1920, 1080, false),
+-			0x1fe000U);
+-	KUNIT_EXPECT_EQ(test, ave_6070_entropy_aux_size(1920, 1080, true),
++	KUNIT_EXPECT_EQ(test, ave_6070_avc_entropy_size(1920, 1080), 0x1fe000U);
++	KUNIT_EXPECT_EQ(test, ave_6070_hevc_entropy_size(1920, 1080, 8, false),
+ 			0x23dc00U);
++	KUNIT_EXPECT_EQ(test, ave_6070_hevc_entropy_size(1920, 1080, 10, true),
++			0x5fa000U);
+ 	KUNIT_EXPECT_EQ(test, ave_6070_mb_input_size(1920, 1080), 0x10000U);
+ 
+ 	/* Non-aligned dimensions exercise the formula rather than a size table. */
+diff --git a/drivers/media/platform/apple/ave/ave-sizes.h b/drivers/media/platform/apple/ave/ave-sizes.h
+index 8c1344b..eb3dd93 100644
+--- a/drivers/media/platform/apple/ave/ave-sizes.h
++++ b/drivers/media/platform/apple/ave/ave-sizes.h
+@@ -35,46 +35,57 @@ struct ave_6070_avc_recon_layout {
+ };
+ 
+ /*
+- * Contiguous 4:2:0 reconstruction surface, compressed in
+- * 32-pixel luma and 16-pixel chroma tile rows over the macroblock-aligned
+- * picture: the luma and chroma data pair first, then the luma and chroma
+- * metadata pair. AVC and HEVC use the same geometry; ten-bit HEVC scales
+- * only the two data regions.
++ * 13.5 AVE_CalcBufSizeOfRecon, compressed DevType >= 9 arm.
++ * Use the macroblock-aligned dimensions sent to the firmware DPB.
+  */
+ static inline struct ave_6070_avc_recon_layout
+-ave_6070_recon_layout(u32 width, u32 height, u32 bit_depth)
++ave_6070_recon_layout(u32 width, u32 height, u32 bit_depth, bool chroma_422)
+ {
+ 	struct ave_6070_avc_recon_layout l = { };
+ 	u32 coded_w = ALIGN(width, 16), coded_h = ALIGN(height, 16);
+-	u32 luma_cols = DIV_ROUND_UP(coded_w, 32);
++	u32 cols = DIV_ROUND_UP(coded_w, 32);
+ 	u32 luma_rows = DIV_ROUND_UP(coded_h + 4, 32);
+-	u32 chroma_cols = DIV_ROUND_UP(coded_w / 2, 16);
+-	u32 chroma_rows = DIV_ROUND_UP(coded_h / 2 + 4, 16);
+-	u32 data_span;
++	u32 chroma_h = chroma_422 ? coded_h : coded_h / 2;
++	u32 chroma_rows = DIV_ROUND_UP(chroma_h + 4, 16);
+ 
+ 	if (bit_depth != 10)
+ 		bit_depth = 8;
+-	l.luma_data = 1024 * luma_cols * luma_rows * bit_depth / 8;
+-	l.chroma_data = ALIGN(512 * chroma_cols * chroma_rows * bit_depth / 8,
+-			      128);
+-	l.luma_metadata = ALIGN(32 * roundup_pow_of_two(luma_cols) *
++	l.luma_data = 1024 * cols * luma_rows * bit_depth / 8;
++	l.chroma_data = ALIGN(512 * cols * chroma_rows * bit_depth / 8, 128);
++	l.luma_metadata = ALIGN(32 * roundup_pow_of_two(cols) *
+ 				roundup_pow_of_two(luma_rows), 128);
+-	l.chroma_metadata = ALIGN(8 * roundup_pow_of_two(chroma_cols) *
++	l.chroma_metadata = ALIGN(8 * roundup_pow_of_two(cols) *
+ 				  roundup_pow_of_two(chroma_rows), 128);
+ 
+-	data_span = ALIGN(l.luma_data + l.chroma_data, 128);
+-	l.luma_data_offset = 0;
+-	l.chroma_data_offset = l.luma_data;
+-	l.luma_metadata_offset = data_span;
+-	l.chroma_metadata_offset = data_span + l.luma_metadata;
+-	l.bytes = data_span + ALIGN(l.luma_metadata + l.chroma_metadata, 128);
++	if (chroma_422) {
++		/* Match the single-buffer layout in 13.5 AVE_CHM_GetFwDPBBuf. */
++		l.chroma_metadata_offset = l.luma_metadata;
++		l.luma_data_offset = l.luma_metadata + l.chroma_metadata;
++		l.chroma_data_offset = l.luma_data_offset + l.luma_data;
++	} else {
++		l.chroma_data_offset = l.luma_data;
++		l.luma_metadata_offset = l.luma_data + l.chroma_data;
++		l.chroma_metadata_offset = l.luma_metadata_offset + l.luma_metadata;
++	}
++	l.bytes = l.luma_data + l.chroma_data + l.luma_metadata + l.chroma_metadata;
+ 	return l;
+ }
+ 
+ static inline struct ave_6070_avc_recon_layout
+ ave_6070_avc_recon_layout(u32 width, u32 height)
+ {
+-	return ave_6070_recon_layout(width, height, 8);
++	return ave_6070_recon_layout(width, height, 8, false);
++}
++
++/* 13.5 HEVC CodedData base for Main 4:2:2 10, before RC and alignment. */
++static inline u32 ave_6070_hevc_422_coded_base(u32 width, u32 height)
++{
++	u64 base = (u64)ALIGN(width, 32) * height * 3 / 2;
++
++	base = base * 5 / 4;
++	if ((u64)width * height <= 1280 * 720)
++		return base * 3 / 2;
++	return base * 6 / 5;
+ }
+ 
+ static inline u32 ave_6070_transcoded_size(u32 coded_bytes)
+@@ -164,19 +175,25 @@ static inline u32 ave_6070_src_neighbor_fw_size(u32 width, bool hevc)
+ 	return ALIGN(max_t(u32, raw, SZ_16K), SZ_16K);
+ }
+ 
+-/* Every channel in a 6070 entropy set has the same backing capacity. */
+-static inline u32 ave_6070_entropy_channel_size(u32 width, u32 height, bool hevc)
++static inline u32 ave_6070_avc_entropy_size(u32 width, u32 height)
+ {
+-	if (hevc)
+-		return 2304 * DIV_ROUND_UP(width, 32) * DIV_ROUND_UP(height, 64);
+-
+ 	return ALIGN(64 * width, 1024) *
+ 	       max_t(u32, 8, DIV_ROUND_UP(height, 64));
+ }
+ 
+-static inline u32 ave_6070_entropy_aux_size(u32 width, u32 height, bool hevc)
++/*
++ * 13.5 AppleAVE2 AVE_CalcBufSizeOfEntropyCoding, HEVC arm.
++ * Budget for the larger of its fixed and picture-height row counts.
++ * Each main and auxiliary channel has the same backing capacity.
++ */
++static inline u32 ave_6070_hevc_entropy_size(u32 width, u32 height,
++					    u32 bit_depth, bool chroma_422)
+ {
+-	return ave_6070_entropy_channel_size(width, height, hevc);
++	u32 bytes_per_column = chroma_422 ? 3072 : 2304;
++	u32 rows = max_t(u32, 4, DIV_ROUND_UP(height, 64));
++
++	return bytes_per_column * (bit_depth == 10 ? 2 : 1) *
++	       DIV_ROUND_UP(width, 32) * rows;
+ }
+ 
+ static inline u32 ave_6070_mb_input_size(u32 width, u32 height)
+diff --git a/drivers/media/platform/apple/ave/ave-writer.c b/drivers/media/platform/apple/ave/ave-writer.c
+index 085af74..017c01c 100644
+--- a/drivers/media/platform/apple/ave/ave-writer.c
++++ b/drivers/media/platform/apple/ave/ave-writer.c
+@@ -188,9 +188,8 @@ static int ave_6070_check_buf(const struct ave_buf *b)
+ }
+ 
+ /*
+- * All 6070 reconstruction selections use the same four-region layout.
+- * Validate both the logical size and the actual DMA extent before publishing
+- * addresses. This is a 4:2:0 check, not a qualification of 4:2:2 firmware.
++ * Validate the logical size and DMA extent of each qualified reconstruction
++ * buffer before publishing addresses.
+  */
+ static int ave_6070_check_recon(const struct ave_session *sess)
+ {
+@@ -201,7 +200,8 @@ static int ave_6070_check_recon(const struct ave_session *sess)
+ 		return -EOPNOTSUPP;
+ 	if (!p->refs || p->refs > AVE_MAX_REFS)
+ 		return -EINVAL;
+-	recon = ave_6070_recon_layout(p->width, p->height, p->bit_depth);
++	recon = ave_6070_recon_layout(p->width, p->height, p->bit_depth,
++				      p->chroma_422);
+ 	for (unsigned int i = 0; i < p->refs; i++) {
+ 		const struct ave_buf *b = &sess->ref_a[i];
+ 
+@@ -264,7 +264,8 @@ static int ave_start_surfaces_6070(struct ave_session *sess, u8 *cmd,
+ 	bool hevc = p->codec == AVE_CODEC_HEVC;
+ 	unsigned int tiles = hevc ? 4 : AVE_6070_AVC_ENTROPY_TILES;
+ 	struct ave_6070_avc_recon_layout recon =
+-		ave_6070_recon_layout(p->width, p->height, p->bit_depth);
++		ave_6070_recon_layout(p->width, p->height, p->bit_depth,
++				      p->chroma_422);
+ 	int ret = ave_start_validate_6070(sess);
+ 
+ 	if (ret)
+@@ -554,6 +555,10 @@ static void ave_start_put8(u8 *cmd, u32 off, u8 val)
+ /* HEVC Start constants (H.265 A.3 and 7.4.3.2). */
+ #define AVE_6070_HEVC_INPUT_CHROMA_FROM_SPS 16 /* bits [4:2] = 4: use SPS format */
+ #define AVE_6070_HEVC_CHROMA_420		1  /* H.265 chroma_format_idc */
++#define AVE_6070_HEVC_CHROMA_422		2
++#define AVE_6070_HEVC_PROFILE_REXT	4
++/* Constraint bytes follow the four PTL source/packing flags. */
++#define AVE_6070_HEVC_REXT_CONSTRAINT_OFFSET	4
+ #define AVE_6070_HEVC_LOG2_MAX_POC_LSB_MINUS4 4 /* eight-bit POC lsb */
+ #define AVE_6070_HEVC_SAO_ALL		GENMASK(15, 0)	/* SAO on for every CTB class */
+ 
+@@ -781,11 +786,13 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
+ 	};
+ 	bool hevc = p->codec == AVE_CODEC_HEVC;
+ 	bool cq = p->rc_mode == 3;
++	bool rext = hevc && fw->kind == AVE_LAYOUT_6070 && p->chroma_422;
+ 	u32 rc_mode;
+ 	s32 min_qp = p->min_qp;
+ 	u32 max_qp = p->max_qp;
+ 	u32 depth = p->bit_depth ?: 8;
+-	u32 crop_r = (p->cw - p->width) / 2, crop_b = (p->ch - p->height) / 2;
++	u32 crop_r = (p->cw - p->width) / 2;
++	u32 crop_b = (p->ch - p->height) / (rext ? 1 : 2);
+ 	bool crop = crop_r || crop_b;
+ 	const struct ave_start_layout *l = &fw->start[p->codec - 1];
+ 
+@@ -996,13 +1003,31 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
+ 	ave_start_put32(cmd, l->hevc_pad,
+ 			1 | (p->cw > p->width ? BIT(16) | BIT(18) : 0) |
+ 				(p->ch > p->height ? BIT(17) | BIT(19) : 0));
+-	ave_start_put32(cmd, l->hevc_profile_a, p->profile);
+-	ave_start_put32(cmd, l->hevc_profile_b, p->profile);
++	ave_start_put32(cmd, l->hevc_profile_a,
++			rext ? AVE_6070_HEVC_PROFILE_REXT : p->profile);
++	ave_start_put32(cmd, l->hevc_profile_b,
++			rext ? AVE_6070_HEVC_PROFILE_REXT : p->profile);
+ 	if (fw->kind == AVE_LAYOUT_6070) {
+-		cmd[l->hevc_compat_a + 1] = depth == 8;
+-		cmd[l->hevc_compat_a + 2] = 1;
+-		cmd[l->hevc_compat_b + 1] = depth == 8;
+-		cmd[l->hevc_compat_b + 2] = 1;
++		if (rext) {
++			/* H.265 Table A.2, Main 4:2:2 10 (inter permitted). */
++			static const u8 constraints[] = {
++				1, 1, 0, /* maximum 12-, 10-, 8-bit */
++				1, 0, 0, /* maximum 4:2:2, 4:2:0, monochrome */
++				0, 0, 1, /* intra, one picture, lower bit rate */
++			};
++
++			cmd[l->hevc_compat_a + AVE_6070_HEVC_PROFILE_REXT] = 1;
++			cmd[l->hevc_compat_b + AVE_6070_HEVC_PROFILE_REXT] = 1;
++			memcpy(cmd + l->hevc_8bit_a + AVE_6070_HEVC_REXT_CONSTRAINT_OFFSET,
++			       constraints, sizeof(constraints));
++			memcpy(cmd + l->hevc_8bit_b + AVE_6070_HEVC_REXT_CONSTRAINT_OFFSET,
++			       constraints, sizeof(constraints));
++		} else {
++			cmd[l->hevc_compat_a + 1] = depth == 8;
++			cmd[l->hevc_compat_a + 2] = 1;
++			cmd[l->hevc_compat_b + 1] = depth == 8;
++			cmd[l->hevc_compat_b + 2] = 1;
++		}
+ 		cmd[l->hevc_8bit_a] = 1;
+ 		cmd[l->hevc_8bit_a + 2] = 1;
+ 		cmd[l->hevc_8bit_a + 3] = 1;
+@@ -1040,7 +1065,8 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
+ 	ave_start_put32(cmd, l->hevc_conf_right, crop_r);
+ 	ave_start_put32(cmd, l->hevc_conf_top, 0);
+ 	ave_start_put32(cmd, l->hevc_conf_bottom, crop_b);
+-	ave_start_put32(cmd, l->hevc_chroma_format, AVE_6070_HEVC_CHROMA_420);
++	ave_start_put32(cmd, l->hevc_chroma_format,
++			rext ? AVE_6070_HEVC_CHROMA_422 : AVE_6070_HEVC_CHROMA_420);
+ 	ave_start_put32(cmd, l->hevc_depth_luma, depth - 8);
+ 	ave_start_put32(cmd, l->hevc_depth_chroma, depth - 8);
+ 	ave_start_put32(cmd, l->hevc_log2_max_poc_lsb_minus4,
+@@ -1209,7 +1235,7 @@ int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
+ 		ave_put32(cmd, l->pic_size, 0xf68);
+ 		if (!p->bit_depth || p->bit_depth == 8 || p->bit_depth == 10) {
+ 			recon = ave_6070_recon_layout(p->width, p->height,
+-						      p->bit_depth ?: 8);
++						      p->bit_depth, p->chroma_422);
+ 			ave_write_recon_selection(cmd, &l->current_recon,
+ 						  &sess->ref_a[pic.current_ref], &recon);
+ 			ave_put64(cmd, l->current_colocated,
+diff --git a/drivers/media/platform/apple/ave/tests/test.c b/drivers/media/platform/apple/ave/tests/test.c
+index b8dc1a2..ef1e240 100644
+--- a/drivers/media/platform/apple/ave/tests/test.c
++++ b/drivers/media/platform/apple/ave/tests/test.c
+@@ -259,6 +259,107 @@ int main(int argc, char **argv)
+ 	struct ave_ctx ctx = { .ave = &dev, .sess = &session };
+ 
+ #ifndef TEST_BASELINE
++	if (argc > 1 && !strcmp(argv[1], "--ave422-layout")) {
++		struct ave_6070_avc_recon_layout recon;
++		const struct ave_recon_selection_layout *selection;
++		struct ave_buf ref = { .dma = 0x10012340000ULL };
++		static const u8 constraints[] = { 1, 1, 0, 1, 0, 0, 0, 0, 1 };
++
++		recon = ave_6070_recon_layout(640, 480, 10, true);
++		assert(recon.luma_data == 409600 && recon.chroma_data == 396800);
++		assert(recon.luma_metadata == 16384 && recon.chroma_metadata == 8192);
++		assert(recon.luma_metadata_offset == 0 && recon.chroma_metadata_offset == 16384);
++		assert(recon.luma_data_offset == 24576 && recon.chroma_data_offset == 434176);
++		assert(recon.bytes == 830976);
++
++		recon = ave_6070_recon_layout(1920, 1080, 10, true);
++		assert(recon.luma_data == 2688000 && recon.chroma_data == 2649600);
++		assert(recon.luma_metadata == 131072 && recon.chroma_metadata == 65536);
++		assert(recon.luma_metadata_offset == 0 && recon.chroma_metadata_offset == 131072);
++		assert(recon.luma_data_offset == 196608 && recon.chroma_data_offset == 2884608);
++		assert(recon.bytes == 5534208);
++		assert(ave_6070_hevc_422_coded_base(1280, 720) == 2592000);
++		assert(ave_6070_hevc_422_coded_base(1280, 722) == 2079360);
++		assert(ave_6070_hevc_422_coded_base(1920, 1080) == 4665600);
++		assert(ave_6070_transcoded_size(4669440) == 2334720);
++
++		dev.layout = &ave_layout_6070_11_1;
++		selection = &dev.layout->process[1].current_recon;
++		size_t len = dev.layout->bytes[1][AVE_IMAGE_START];
++		size_t plen = dev.layout->bytes[1][AVE_IMAGE_PROCESS];
++		u8 *cmd = calloc(1, max(len, plen));
++
++		assert(cmd);
++		ave_write_recon_selection(cmd, selection, &ref, &recon);
++		assert(get_unaligned_le64(cmd + selection->luma_metadata) == ref.dma);
++		assert(get_unaligned_le64(cmd + selection->chroma_metadata) == ref.dma + 131072);
++		assert(get_unaligned_le64(cmd + selection->luma_data) == ref.dma + 196608);
++		assert(get_unaligned_le64(cmd + selection->chroma_data) == ref.dma + 2884608);
++
++		/* Test the config writer directly. The public Start gate stays closed. */
++		params(&session.p, AVE_CODEC_HEVC, 1918, 1080);
++		session.p.bit_depth = 10;
++		session.p.chroma_422 = true;
++		memset(cmd, 0, len);
++		ave_image_start(cmd, len, dev.layout, AVE_CODEC_HEVC, false, false);
++		ave_start_config(&session.p, cmd, dev.layout);
++		assert(get_unaligned_le32(cmd + 0x105d0) == 4);
++		assert(get_unaligned_le32(cmd + 0x246ac) == 4);
++		for (unsigned int i = 0; i < 32; i++) {
++			assert(cmd[0x105d4 + i] == (i == 4));
++			assert(cmd[0x246b0 + i] == (i == 4));
++		}
++		assert(!memcmp(cmd + 0x105f8, constraints, sizeof(constraints)));
++		assert(!memcmp(cmd + 0x246d4, constraints, sizeof(constraints)));
++		assert(get_unaligned_le32(cmd + 0x248c8) == 2);
++		assert(get_unaligned_le32(cmd + 0x248e8) == 1);
++		assert(get_unaligned_le32(cmd + 0x248f0) == 8);
++		assert(get_unaligned_le32(cmd + 0x248f4) == 2);
++		assert(get_unaligned_le32(cmd + 0x248f8) == 2);
++		free(cmd);
++		puts("ok: 4:2:2 reconstruction, coded budget, and RExt fields");
++		return 0;
++	}
++
++	if (argc > 1 && !strcmp(argv[1], "--ave422-entropy")) {
++		/* Exercise both row-count arms, chroma and bit-depth factors. */
++		assert(ave_6070_hevc_entropy_size(160, 64, 8, false) == 46080);
++		assert(ave_6070_hevc_entropy_size(160, 64, 10, true) == 122880);
++		assert(ave_6070_hevc_entropy_size(640, 480, 8, true) == 491520);
++		assert(ave_6070_hevc_entropy_size(640, 480, 10, true) == 983040);
++		assert(ave_6070_hevc_entropy_size(160, 257, 10, false) == 115200);
++
++		dev.layout = &ave_layout_6070_11_1;
++		const struct ave_start_layout *layout = &dev.layout->start[1];
++		size_t len = dev.layout->bytes[1][AVE_IMAGE_START];
++		u8 *cmd = malloc(len);
++
++		assert(cmd);
++		params(&session.p, AVE_CODEC_HEVC, 160, 64);
++		session.p.bit_depth = 10;
++		session.p.profile = 2;
++		assert(ave_sess_alloc(&dev, &session) == 0);
++		assert(ave_build_start(&ctx, cmd, len) == 0);
++		for (unsigned int set = 0; set < layout->entropy.sets; set++) {
++			for (unsigned int tile = 0; tile < 4; tile++) {
++				u32 bank = layout->entropy.size +
++					   set * layout->entropy.size_set_stride;
++				u32 main = bank + 2 * tile * layout->entropy.size_entry_stride;
++				u32 aux = main + layout->entropy.size_entry_stride;
++
++				assert(session.tile[set][tile].size == 92160);
++				assert(session.tile_aux[set][tile].size == 92160);
++				assert(get_unaligned_le32(cmd + main) == 92160);
++				assert(get_unaligned_le32(cmd + aux) == 92160);
++			}
++		}
++		ave_sess_free_bufs(&dev, &session);
++		assert(alloc_count == free_count);
++		free(cmd);
++		puts("ok: HEVC entropy factors and 6070 Start channel sizes");
++		return 0;
++	}
++
+ 	if (argc > 1 && !strcmp(argv[1], "--ave422-guard")) {
+ 		dev.layout = &ave_layout_6070_11_1;
+ 		params(&session.p, AVE_CODEC_HEVC, 640, 480);

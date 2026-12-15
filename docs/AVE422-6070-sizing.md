@@ -1,7 +1,9 @@
 # AVE422 on 6070.11.1
 
 Patch 0003 follows patches 0001 and 0002 at publication checkpoint `5910e2f`.
-The allocator, Start and Process still reject 4:2:2. P210 remains unadvertised.
+At this checkpoint, the allocator, Start and Process rejected 4:2:2.
+See [patch 0004 and the qualification procedure](AVE422-experimental.md) for
+the experimental P210 path.
 
 I retrieved two members from Apple's macOS 13.5 build 22G74 restore archive for
 offline disassembly. The H13C IM4P and Mac13j kernelcache matched the hashes

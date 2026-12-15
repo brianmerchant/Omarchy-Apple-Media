@@ -1,0 +1,1386 @@
+diff --git a/drivers/media/platform/apple/ave/ave-cmd.c b/drivers/media/platform/apple/ave/ave-cmd.c
+index d301e36..2e327fd 100644
+--- a/drivers/media/platform/apple/ave/ave-cmd.c
++++ b/drivers/media/platform/apple/ave/ave-cmd.c
+@@ -205,6 +205,10 @@ int ave_cmd_process(struct ave_ctx *ctx, unsigned int slot,
+ 				last);
+ 	if (ret)
+ 		return ret;
++	if (p->chroma_422) {
++		s->p210_dma = 0;
++		s->p210_extent = 0;
++	}
+ 	if (!sess->frames)
+ 		ave_debugfs_save(ave, p->codec, AVE_IMAGE_PROCESS, cmd, len);
+ 
+diff --git a/drivers/media/platform/apple/ave/ave-drv.c b/drivers/media/platform/apple/ave/ave-drv.c
+index 87f6801..9d87fd5 100644
+--- a/drivers/media/platform/apple/ave/ave-drv.c
++++ b/drivers/media/platform/apple/ave/ave-drv.c
+@@ -30,6 +30,11 @@
+ 
+ #define AVE_AUTOSUSPEND_MS 2000
+ 
++static bool experimental_hevc_422;
++module_param(experimental_hevc_422, bool, 0444);
++MODULE_PARM_DESC(experimental_hevc_422,
++		 "Enable experimental P210 HEVC Main 4:2:2 10 on T6001 firmware 6070.11.1");
++
+ static const struct ave_coproc_regs ave_coproc_v40 = {
+ 	.vcbar = AVE_COPROC_VCBAR,
+ 	.timebase_freq = AVE_COPROC_TIMEBASE_FREQ,
+@@ -578,6 +583,8 @@ static int ave_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 	ave->dev = dev;
+ 	ave->variant = of_device_get_match_data(dev);
++	ave->p210_opt_in = experimental_hevc_422 &&
++			   of_machine_is_compatible("apple,t6001");
+ 	if (!ave->variant)
+ 		return -ENODEV;
+ 	mutex_init(&ave->hw_lock);
+diff --git a/drivers/media/platform/apple/ave/ave-layout.c b/drivers/media/platform/apple/ave/ave-layout.c
+index 151b9b5..4e53580 100644
+--- a/drivers/media/platform/apple/ave/ave-layout.c
++++ b/drivers/media/platform/apple/ave/ave-layout.c
+@@ -727,7 +727,7 @@ const struct ave_fw_layout ave_layout_6070_11_1 = {
+ 					.entry_stride = 8, .bank_stride = 0x88,
+ 					.values = 1 },
+ 			.entropy = { .address = 0xf830, .size = 0xfa30,
+-				     .entries = 16, .sets = 2,
++				     .entries = 16, .sets = AVE_6070_HEVC_ENTROPY_SETS,
+ 				     .address_entry_stride = 0x20,
+ 				     .address_set_stride = 8,
+ 				     .size_entry_stride = 0x10,
+diff --git a/drivers/media/platform/apple/ave/ave-sess.c b/drivers/media/platform/apple/ave/ave-sess.c
+index 7beb4ff..5c159a5 100644
+--- a/drivers/media/platform/apple/ave/ave-sess.c
++++ b/drivers/media/platform/apple/ave/ave-sess.c
+@@ -40,7 +40,6 @@
+ 
+ #define AVE_META_PARAMS 0xb2a4
+ #define AVE_META_SCAN_FROM 0x200
+-#define AVE_SHDR_BYTES (256 * 0x400)
+ #define AVE_SHDR_ENTRY_BYTES 0x400
+ #define AVE_PARAM_SETS_BYTES 0x1000
+ #define AVE_CODED_MIN 0x3c000
+@@ -132,8 +131,12 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
+ 	p->cw = ALIGN(p->width, 16);
+ 	p->ch = ALIGN(p->height, 16);
+ 	p->stride = ctx->src_fmt.plane_fmt[0].bytesperline;
+-	p->sample_bytes = ctx->src_fmt.pixelformat == V4L2_PIX_FMT_P010 ? 2 : 1;
+-	p->chroma_422 = false; /* P210 negotiation is deliberately not enabled. */
++	p->chroma_422 = ctx->src_fmt.pixelformat == V4L2_PIX_FMT_P210;
++	p->sample_bytes = p->chroma_422 ||
++			  ctx->src_fmt.pixelformat == V4L2_PIX_FMT_P010 ? 2 : 1;
++	if (p->chroma_422 && (!ave_422_supported(ctx->ave) ||
++			      p->codec != AVE_CODEC_HEVC || ctx->b_frames))
++		return -EOPNOTSUPP;
+ 	p->mbs = (p->cw / 16) * (p->ch / 16);
+ 	p->fps_num = ctx->timeperframe.denominator;
+ 	p->fps_den = ctx->timeperframe.numerator;
+@@ -161,7 +164,7 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
+ 		p->min_qp = ctx->hevc_min_qp;
+ 		p->max_qp = ctx->hevc_max_qp;
+ 	}
+-	if (p->min_qp > p->max_qp)
++	if (p->min_qp > (s32)p->max_qp)
+ 		p->min_qp = p->max_qp;
+ 
+ 	/*
+@@ -171,9 +174,10 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
+ 	 * sets the profile from the raw format, so only a profile set after it
+ 	 * gets here.
+ 	 */
+-	if ((p->codec == AVE_CODEC_HEVC &&
+-	     ctx->hevc_profile == V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10) !=
+-	    (p->sample_bytes == 2)) {
++	if (!p->chroma_422 &&
++	    ((p->codec == AVE_CODEC_HEVC &&
++	      ctx->hevc_profile == V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10) !=
++	     (p->sample_bytes == 2))) {
+ 		dev_info_ratelimited(ctx->ave->dev, "%s%s does not take %s input\n",
+ 				     p->codec == AVE_CODEC_HEVC ? "HEVC " : "H.264",
+ 				     p->codec != AVE_CODEC_HEVC ? "" :
+@@ -248,20 +252,22 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
+ 		return level;
+ 	p->level = level;
+ 
+-	/* Coded-data capacity: 1.5 bytes per (aligned) pixel, 16 KiB pages. */
+-	p->coded_cap = ALIGN(3 * (p->codec == AVE_CODEC_HEVC ? ALIGN(p->width, 32) :
+-							       ALIGN(p->width, 16)) *
+-			     ALIGN(p->height, 16) / 2, SZ_16K);
+-	/* The 4:2:2 base includes the Main 4:2:2 10 depth adjustment. */
+-	if (ctx->ave->layout->kind == AVE_LAYOUT_6070 && p->chroma_422)
+-		p->coded_cap = ALIGN(ave_6070_hevc_422_coded_base(p->width,
+-								p->height), SZ_16K);
+-	else if (p->bit_depth == 10)
+-		p->coded_cap = ALIGN(p->coded_cap * 5 / 4, SZ_16K);
+-	/* Constant quality can exceed the bit-rate modes' frame size; macOS sizes up to 2x. */
+-	if (p->rc_mode == AVE_RC_CQ)
+-		p->coded_cap = ALIGN(p->coded_cap * 2, SZ_16K);
+-	p->coded_cap = max_t(u32, p->coded_cap, AVE_CODED_MIN);
++	if (p->chroma_422) {
++		p->coded_cap = ave_6070_hevc_422_coded_capacity(p->width, p->height);
++		if (ctx->dst_fmt.plane_fmt[0].sizeimage < p->coded_cap + SZ_64K)
++			return -EINVAL;
++	} else {
++		u32 align = p->codec == AVE_CODEC_HEVC ? 32 : 16;
++
++		/* Coded-data capacity: 1.5 bytes per aligned pixel, 16 KiB pages. */
++		p->coded_cap = ALIGN(3 * ALIGN(p->width, align) * p->ch / 2, SZ_16K);
++		if (p->bit_depth == 10)
++			p->coded_cap = ALIGN(p->coded_cap * 5 / 4, SZ_16K);
++		/* Constant quality can need twice the base capacity. */
++		if (p->rc_mode == AVE_RC_CQ)
++			p->coded_cap = ALIGN(p->coded_cap * 2, SZ_16K);
++		p->coded_cap = max_t(u32, p->coded_cap, AVE_CODED_MIN);
++	}
+ 	if (ctx->ave->layout->counted && !ctx->ave->layout->any_gop &&
+ 	    (p->fps_num != 30ULL * p->fps_den ||
+ 	     (!p->bframes && (p->codec == AVE_CODEC_HEVC || (!baseline && !p->intra_only))))) {
+@@ -313,9 +319,8 @@ static void ave_req(struct ave_buf_req *r, unsigned int *n, struct ave_buf *b, s
+ 
+ /*
+  * Working buffer sizes, all from the requested picture size. The DMA layer
+- * aligns each mapping to a power of two in the encoder's 256 MiB window, so
+- * the buffers are mapped largest first: the smaller ones then fill the
+- * alignment gaps the large ones leave.
++ * can align each IOVA to the next power of two of the mapping size. Map
++ * largest first so smaller buffers can fill the resulting alignment gaps.
+  */
+ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
+ {
+@@ -323,7 +328,8 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
+ 	const struct ave_fw_layout *fw = ave->layout;
+ 	bool hevc = p->codec == AVE_CODEC_HEVC;
+ 	bool fw6070 = fw->kind == AVE_LAYOUT_6070;
+-	unsigned int entropy_sets = fw6070 ? AVE_ENTROPY_SETS : 1;
++	unsigned int entropy_sets = p->chroma_422 ? AVE_6070_HEVC_ENTROPY_SETS :
++						 fw6070 ? AVE_ENTROPY_SETS : 1;
+ 	unsigned int entropy_tiles = hevc ? 4 :
+ 		fw6070 ? AVE_6070_AVC_ENTROPY_TILES : AVE_TILE_BUFS;
+ 	unsigned int neighbour_sets = fw6070 ? AVE_NEIGHBOUR_SETS : 1;
+@@ -336,8 +342,7 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
+ 	unsigned int n = 0;
+ 	int ret = 0;
+ 
+-	/* 4:2:2 input and working buffers still need runtime qualification. */
+-	if (p->chroma_422)
++	if (p->chroma_422 && !ave_422_session_ok(ave, p))
+ 		return -EOPNOTSUPP;
+ 
+ 	r = kcalloc(AVE_MAX_BUF_REQS, sizeof(*r), GFP_KERNEL);
+@@ -757,6 +762,29 @@ static void ave_note_copy(struct ave_ctx *ctx, u32 stride, const char *how)
+ 		ctx->sess->p.stride, how);
+ }
+ 
++static int ave_sess_input_p210(struct ave_slot *slot, struct vb2_buffer *vb,
++			       const struct ave_params *p, dma_addr_t *input)
++{
++	size_t offset = vb->planes[0].data_offset;
++	size_t length = vb2_plane_size(vb, 0);
++	size_t payload = vb2_get_plane_payload(vb, 0);
++	size_t visible = ave_raw_frame_bytes(p->stride, p->height, true);
++	size_t frame = ave_raw_frame_bytes(p->stride, p->ch, true);
++	u64 base = vb2_dma_contig_plane_dma_addr(vb, 0);
++
++	slot->p210_dma = 0;
++	slot->p210_extent = 0;
++	if (offset > payload || payload > length || payload - offset < visible ||
++	    length - offset < frame || !ave_p210_dma_range(base, offset + frame) ||
++	    !IS_ALIGNED(base + offset, SZ_16K))
++		return -EINVAL;
++
++	slot->p210_dma = base + offset;
++	slot->p210_extent = frame;
++	*input = slot->p210_dma;
++	return 0;
++}
++
+ /*
+  * The input picture for @slot, as a DART address. The encoder reads NV12 (P010)
+  * with the 64-byte aligned stride S_FMT reported and chroma right after
+@@ -786,6 +814,9 @@ int ave_sess_input(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buffe
+ 	u8 *to;
+ 	int ret;
+ 
++	if (p->chroma_422)
++		return ave_sess_input_p210(&sess->slot[slot], vb, p, input);
++
+ 	*input = vb2_dma_contig_plane_dma_addr(vb, 0) + off;
+ 	if (!used || used >= p->stride * rows || used % rows || used / rows < width) {
+ 		if ((size_t)off + frame > vb2_plane_size(vb, 0)) {
+@@ -1502,6 +1533,8 @@ int ave_sess_output(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buff
+ 		}
+ 	}
+ 	if (!result.coded_bytes || result.coded_bytes > sess->p.coded_cap ||
++	    (sess->p.chroma_422 && (result.coded_bytes > s->coded.size ||
++				     result.coded_bytes > s->coded.alloc)) ||
+ 	    result.slice_header_bytes > AVE_SHDR_ENTRY_BYTES ||
+ 	    ps + result.slice_header_bytes + result.coded_bytes > room) {
+ 		dev_err(ctx->ave->dev, "bad output sizes %u/%u (capacity %u, room %zu)\n",
+diff --git a/drivers/media/platform/apple/ave/ave-sizes.h b/drivers/media/platform/apple/ave/ave-sizes.h
+index eb3dd93..4dafc43 100644
+--- a/drivers/media/platform/apple/ave/ave-sizes.h
++++ b/drivers/media/platform/apple/ave/ave-sizes.h
+@@ -88,6 +88,20 @@ static inline u32 ave_6070_hevc_422_coded_base(u32 width, u32 height)
+ 	return base * 6 / 5;
+ }
+ 
++/* 6070 constant quality reserves twice the page-rounded coded base. */
++static inline u32 ave_6070_hevc_422_coded_capacity(u32 width, u32 height)
++{
++	return 2 * ALIGN(ave_6070_hevc_422_coded_base(width, height), SZ_16K);
++}
++
++static inline bool ave_p210_dma_range(u64 dma, size_t bytes)
++{
++	/* T6000 DART input addresses are 32-bit; 42 bits is the PA width. */
++	const u64 limit = 1ULL << 32;
++
++	return dma && dma < limit && bytes && bytes <= limit - dma;
++}
++
+ static inline u32 ave_6070_transcoded_size(u32 coded_bytes)
+ {
+ 	return ALIGN(DIV_ROUND_UP(coded_bytes, 2), 4096);
+diff --git a/drivers/media/platform/apple/ave/ave-v4l2.c b/drivers/media/platform/apple/ave/ave-v4l2.c
+index 35ce00e..49e7f98 100644
+--- a/drivers/media/platform/apple/ave/ave-v4l2.c
++++ b/drivers/media/platform/apple/ave/ave-v4l2.c
+@@ -61,6 +61,7 @@ static const u32 ave_coded_fmts[] = {
+ static const u32 ave_raw_fmts[] = {
+ 	V4L2_PIX_FMT_NV12,
+ 	V4L2_PIX_FMT_P010,
++	V4L2_PIX_FMT_P210,
+ };
+ 
+ static const struct v4l2_event ave_eos_event = {
+@@ -100,8 +101,11 @@ static bool ave_raw_fmt_ok(const struct ave_dev *ave, u32 coded, u32 fourcc)
+ {
+ 	if (fourcc == V4L2_PIX_FMT_NV12)
+ 		return true;
+-	return fourcc == V4L2_PIX_FMT_P010 && coded == V4L2_PIX_FMT_HEVC &&
+-	       ave_main10_supported(ave);
++	if (coded != V4L2_PIX_FMT_HEVC)
++		return false;
++	if (fourcc == V4L2_PIX_FMT_P210)
++		return ave_422_supported(ave);
++	return fourcc == V4L2_PIX_FMT_P010 && ave_main10_supported(ave);
+ }
+ 
+ /* HEVC Main tier levels 5 to 5.2 allow at most this many luma samples. */
+@@ -117,46 +121,60 @@ static void ave_clamp_size(u32 coded, u32 *w, u32 *h)
+ }
+ 
+ /*
+- * Raw NV12 or P010, one buffer: Y plane, then interleaved CbCr at half
+- * height. P010 holds 10-bit samples in the high bits of 16-bit words; it
+- * is the input for HEVC Main 10. @coded is the context's coded format,
+- * which limits the size and the formats: a raw format @coded cannot take
+- * becomes NV12, and ENUM_FMT does not list it for @coded.
++ * Linear semiplanar input in one buffer. NV12/P010 have half-height UV.
++ * P210 has full-height UV and, like P010, stores samples in the high
++ * bits of 16-bit words.
+  */
+ static void ave_fill_raw(const struct ave_dev *ave,
+ 			 struct v4l2_pix_format_mplane *f, u32 coded)
+ {
+-	u32 stride, height, bytes;
++	u32 stride, height, bytes, max_stride;
++	bool p210;
+ 
+ 	if (!ave_raw_fmt_ok(ave, coded, f->pixelformat))
+ 		f->pixelformat = V4L2_PIX_FMT_NV12;
+-	bytes = f->pixelformat == V4L2_PIX_FMT_P010 ? 2 : 1;
++	p210 = f->pixelformat == V4L2_PIX_FMT_P210;
++	bytes = p210 || f->pixelformat == V4L2_PIX_FMT_P010 ? 2 : 1;
+ 	ave_clamp_size(coded, &f->width, &f->height);
++	if (p210)
++		f->width = round_down(f->width, AVE_STEP);
++	height = ALIGN(f->height, AVE_STEP);
++	max_stride = 2 * AVE_MAX_W * bytes;
++	/* Leave room for the minimum OUTPUT queue at its IOVA alignment. */
++	if (p210)
++		max_stride = min(max_stride, (u32)round_down(
++			rounddown_pow_of_two(AVE_OUTPUT_BUDGET / (AVE_MAX_SLOTS + 1)) /
++			(2 * height), AVE_STRIDE_ALIGN));
+ 	/* Keep a client's stride, within reason, rounded to 64 bytes. */
+ 	stride = ALIGN(clamp_t(u32, f->plane_fmt[0].bytesperline, f->width * bytes,
+-			       2 * AVE_MAX_W * bytes),
+-		       AVE_STRIDE_ALIGN);
+-	height = ALIGN(f->height, AVE_STEP);
++			       max_stride), AVE_STRIDE_ALIGN);
+ 	f->num_planes = 1;
+ 	f->plane_fmt[0].bytesperline = stride;
+-	f->plane_fmt[0].sizeimage = ave_raw_frame_bytes(stride, height, false);
++	f->plane_fmt[0].sizeimage = ave_raw_frame_bytes(stride, height, p210);
+ 	f->field = V4L2_FIELD_NONE;
+ 	memset(f->plane_fmt[0].reserved, 0, sizeof(f->plane_fmt[0].reserved));
+ 	memset(f->reserved, 0, sizeof(f->reserved));
+ }
+ 
+-static void ave_fill_coded(struct v4l2_pix_format_mplane *f)
++static void ave_fill_coded(struct v4l2_pix_format_mplane *f, bool p210)
+ {
+ 	u32 min;
++	u32 max_size = SZ_32M;
+ 
+ 	if (!ave_fmt_listed(ave_coded_fmts, ARRAY_SIZE(ave_coded_fmts), f->pixelformat))
+ 		f->pixelformat = ave_coded_fmts[0];
+ 	ave_clamp_size(f->pixelformat, &f->width, &f->height);
+ 	/* The firmware's coded-data capacity plus parameter sets and headers. */
+-	min = ALIGN(3 * ALIGN(f->width, 32) * ALIGN(f->height, 16) / 2, SZ_16K) + SZ_64K;
++	if (p210 && f->pixelformat == V4L2_PIX_FMT_HEVC) {
++		min = ave_6070_hevc_422_coded_capacity(f->width, f->height) + SZ_64K;
++		max_size = SZ_64M;
++	} else {
++		min = ALIGN(3 * ALIGN(f->width, 32) * ALIGN(f->height, 16) / 2,
++			    SZ_16K) + SZ_64K;
++	}
+ 	f->num_planes = 1;
+ 	f->plane_fmt[0].bytesperline = 0;
+-	f->plane_fmt[0].sizeimage = clamp_t(u32, f->plane_fmt[0].sizeimage, min, SZ_32M);
++	f->plane_fmt[0].sizeimage = clamp_t(u32, f->plane_fmt[0].sizeimage, min, max_size);
+ 	f->field = V4L2_FIELD_NONE;
+ 	memset(f->plane_fmt[0].reserved, 0, sizeof(f->plane_fmt[0].reserved));
+ 	memset(f->reserved, 0, sizeof(f->reserved));
+@@ -176,7 +194,7 @@ static void ave_reset_fmts(struct ave_ctx *ctx)
+ 							     V4L2_PIX_FMT_H264;
+ 	dst->width = AVE_DEFAULT_W;
+ 	dst->height = AVE_DEFAULT_H;
+-	ave_fill_coded(dst);
++	ave_fill_coded(dst, false);
+ 
+ 	memset(src, 0, sizeof(*src));
+ 	src->width = dst->width;
+@@ -223,6 +241,9 @@ static int ave_enum_fmt_out(struct file *file, void *priv, struct v4l2_fmtdesc *
+ 			continue;
+ 		if (n++ == f->index) {
+ 			f->pixelformat = ave_raw_fmts[i];
++			if (f->pixelformat == V4L2_PIX_FMT_P210)
++				strscpy(f->description, "10-bit Y/CbCr 4:2:2",
++					sizeof(f->description));
+ 			return 0;
+ 		}
+ 	}
+@@ -239,7 +260,8 @@ static int ave_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsiz
+ 		return -EINVAL;
+ 	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
+ 	fs->stepwise = (struct v4l2_frmsize_stepwise){
+-		AVE_MIN_W, AVE_MAX_W, 2, AVE_MIN_H, AVE_MAX_H, 2,
++		AVE_MIN_W, AVE_MAX_W, fs->pixel_format == V4L2_PIX_FMT_P210 ? AVE_STEP : 2,
++		AVE_MIN_H, AVE_MAX_H, 2,
+ 	};
+ 	return 0;
+ }
+@@ -258,7 +280,15 @@ static int ave_g_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
+ 
+ static int ave_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
+ {
+-	ave_fill_coded(&f->fmt.pix_mp);
++	struct ave_ctx *ctx = ave_file_to_ctx(file);
++	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
++	bool p210 = ctx->src_fmt.pixelformat == V4L2_PIX_FMT_P210;
++
++	if (p210 && pix->pixelformat == V4L2_PIX_FMT_HEVC) {
++		pix->width = ctx->src_fmt.width;
++		pix->height = ctx->src_fmt.height;
++	}
++	ave_fill_coded(pix, p210);
+ 	return 0;
+ }
+ 
+@@ -267,6 +297,9 @@ static int ave_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
+ 	struct ave_ctx *ctx = ave_file_to_ctx(file);
+ 	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
+ 
++	if (pix->pixelformat == V4L2_PIX_FMT_P210 &&
++	    !ave_raw_fmt_ok(ctx->ave, ctx->dst_fmt.pixelformat, pix->pixelformat))
++		return -EINVAL;
+ 	ave_fill_raw(ctx->ave, pix, ctx->dst_fmt.pixelformat);
+ 	if (pix->colorspace == V4L2_COLORSPACE_DEFAULT) {
+ 		pix->colorspace = ctx->src_fmt.colorspace;
+@@ -289,10 +322,17 @@ static void ave_sync_hevc_profile(struct ave_ctx *ctx)
+ {
+ 	/* Only HEVC takes P010, so with H.264 this only undoes an automatic Main 10. */
+ 	bool ten = ctx->src_fmt.pixelformat == V4L2_PIX_FMT_P010;
++	bool p210 = ctx->src_fmt.pixelformat == V4L2_PIX_FMT_P210;
+ 	s32 cur;
+ 
+ 	if (!ctx->hevc_profile_ctrl)
+ 		return;
++	/* The standard profile menu has no RExt entry. P210 selects it. */
++	v4l2_ctrl_lock(ctx->hevc_profile_ctrl);
++	v4l2_ctrl_activate(ctx->hevc_profile_ctrl, !p210);
++	v4l2_ctrl_unlock(ctx->hevc_profile_ctrl);
++	if (p210)
++		return;
+ 	cur = v4l2_ctrl_g_ctrl(ctx->hevc_profile_ctrl);
+ 	if (ten && cur != V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10) {
+ 		v4l2_ctrl_s_ctrl(ctx->hevc_profile_ctrl, V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10);
+@@ -316,7 +356,7 @@ static int ave_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
+ 	if (vb2_is_busy(vq))
+ 		return -EBUSY;
+ 	/* The coded format comes first; the raw side follows its size. */
+-	ave_fill_coded(pix);
++	ave_try_fmt_cap(file, priv, f);
+ 	/* A raw format the new codec cannot take (P010 for H.264) becomes NV12. */
+ 	raw_ok = ave_raw_fmt_ok(ctx->ave, pix->pixelformat, ctx->src_fmt.pixelformat);
+ 	if (!raw_ok && vb2_is_busy(out_vq))
+@@ -337,6 +377,8 @@ static int ave_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
+ 	struct ave_ctx *ctx = ave_file_to_ctx(file);
+ 	struct vb2_queue *vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
+ 	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
++	struct v4l2_pix_format_mplane dst = ctx->dst_fmt;
++	bool p210;
+ 	int ret;
+ 
+ 	if (vb2_is_busy(vq))
+@@ -344,17 +386,26 @@ static int ave_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
+ 	ret = ave_try_fmt_out(file, priv, f);
+ 	if (ret)
+ 		return ret;
+-	ctx->src_fmt = *pix;
+-	ave_sync_hevc_profile(ctx);
++	p210 = pix->pixelformat == V4L2_PIX_FMT_P210;
++	if ((p210 || ctx->src_fmt.pixelformat == V4L2_PIX_FMT_P210) &&
++	    vb2_is_busy(v4l2_m2m_get_vq(ctx->fh.m2m_ctx,
++				       V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)))
++		return -EBUSY;
++	if (p210 && ctx->b_frames)
++		return -EOPNOTSUPP;
+ 
+ 	/* The coded size follows the raw size (crop is the whole frame). */
+-	ctx->dst_fmt.width = pix->width;
+-	ctx->dst_fmt.height = pix->height;
+-	ctx->dst_fmt.colorspace = pix->colorspace;
+-	ctx->dst_fmt.xfer_func = pix->xfer_func;
+-	ctx->dst_fmt.ycbcr_enc = pix->ycbcr_enc;
+-	ctx->dst_fmt.quantization = pix->quantization;
+-	ave_fill_coded(&ctx->dst_fmt);
++	dst.width = pix->width;
++	dst.height = pix->height;
++	dst.colorspace = pix->colorspace;
++	dst.xfer_func = pix->xfer_func;
++	dst.ycbcr_enc = pix->ycbcr_enc;
++	dst.quantization = pix->quantization;
++	ave_fill_coded(&dst, p210);
++
++	ctx->src_fmt = *pix;
++	ctx->dst_fmt = dst;
++	ave_sync_hevc_profile(ctx);
+ 	return 0;
+ }
+ 
+@@ -521,6 +572,8 @@ static int ave_s_ctrl(struct v4l2_ctrl *ctrl)
+ 		WRITE_ONCE(ctx->force_key_frame, true);
+ 		break;
+ 	case V4L2_CID_MPEG_VIDEO_B_FRAMES:
++		if (ctrl->val && ctx->src_fmt.pixelformat == V4L2_PIX_FMT_P210)
++			return -EOPNOTSUPP;
+ 		ctx->b_frames = ctrl->val;
+ 		break;
+ 	case V4L2_CID_MPEG_VIDEO_H264_PROFILE:
+@@ -703,8 +756,14 @@ static int ave_queue_setup(struct vb2_queue *vq, unsigned int *nbufs, unsigned i
+ 		dev_dbg(ctx->ave->dev, "%s queue: %u buffers asked, %u given\n",
+ 			V4L2_TYPE_IS_OUTPUT(vq->type) ? "OUTPUT" : "CAPTURE", *nbufs, max - have);
+ 	*nbufs = min(*nbufs, max - have);
+-	if (*nplanes)
+-		return (*nplanes != 1 || sizes[0] < f->plane_fmt[0].sizeimage) ? -EINVAL : 0;
++	if (*nplanes) {
++		if (*nplanes != 1 || sizes[0] < f->plane_fmt[0].sizeimage)
++			return -EINVAL;
++		if (ctx->src_fmt.pixelformat == V4L2_PIX_FMT_P210 &&
++		    PAGE_ALIGN((unsigned long)sizes[0]) > slot)
++			return -EINVAL;
++		return 0;
++	}
+ 	*nplanes = 1;
+ 	sizes[0] = f->plane_fmt[0].sizeimage;
+ 	return 0;
+diff --git a/drivers/media/platform/apple/ave/ave-writer.c b/drivers/media/platform/apple/ave/ave-writer.c
+index 017c01c..a04b73e 100644
+--- a/drivers/media/platform/apple/ave/ave-writer.c
++++ b/drivers/media/platform/apple/ave/ave-writer.c
+@@ -187,6 +187,12 @@ static int ave_6070_check_buf(const struct ave_buf *b)
+ 	return b->dma && IS_ALIGNED(b->dma, SZ_16K) ? 0 : -EINVAL;
+ }
+ 
++static bool ave_6070_p210_extent_ok(const struct ave_buf *b, size_t need)
++{
++	return IS_ALIGNED(b->dma, SZ_16K) && b->size >= need && b->alloc >= b->size &&
++	       ave_p210_dma_range(b->dma, b->size);
++}
++
+ /*
+  * Validate the logical size and DMA extent of each qualified reconstruction
+  * buffer before publishing addresses.
+@@ -196,8 +202,6 @@ static int ave_6070_check_recon(const struct ave_session *sess)
+ 	const struct ave_params *p = &sess->p;
+ 	struct ave_6070_avc_recon_layout recon;
+ 
+-	if (p->chroma_422)
+-		return -EOPNOTSUPP;
+ 	if (!p->refs || p->refs > AVE_MAX_REFS)
+ 		return -EINVAL;
+ 	recon = ave_6070_recon_layout(p->width, p->height, p->bit_depth,
+@@ -208,17 +212,44 @@ static int ave_6070_check_recon(const struct ave_session *sess)
+ 		if (ave_6070_check_buf(b) || b->size < recon.bytes ||
+ 		    b->alloc < recon.bytes)
+ 			return -EINVAL;
++		/* All four derived regions are contiguous within recon.bytes. */
++		if (p->chroma_422 && !ave_6070_p210_extent_ok(b, recon.bytes))
++			return -EINVAL;
+ 	}
+ 	return 0;
+ }
+ 
++static bool ave_6070_p210_slots_ok(const struct ave_session *sess)
++{
++	const struct ave_params *p = &sess->p;
++	u32 entropy = ave_6070_hevc_entropy_size(p->width, p->height, 10, true);
++	u32 transcode = ave_6070_transcoded_size(p->coded_cap);
++
++	for (unsigned int slot = 0; slot < p->slots; slot++)
++		if (!ave_6070_p210_extent_ok(&sess->slot[slot].coded, p->coded_cap) ||
++		    !ave_6070_p210_extent_ok(&sess->slot[slot].meta, AVE_6070_CODED_HEADER_BYTES) ||
++		    !ave_6070_p210_extent_ok(&sess->slot[slot].aux, AVE_SHDR_BYTES))
++			return false;
++	for (unsigned int set = 0; set < AVE_6070_HEVC_ENTROPY_SETS; set++)
++		for (unsigned int tile = 0; tile < 4; tile++)
++			if (!ave_6070_p210_extent_ok(&sess->tile[set][tile], entropy) ||
++			    !ave_6070_p210_extent_ok(&sess->tile_aux[set][tile], entropy))
++				return false;
++	for (unsigned int i = 0; i < 2; i++)
++		if (!ave_6070_p210_extent_ok(&sess->hevc_transcoded[i], transcode))
++			return false;
++	return true;
++}
++
+ static int ave_start_validate_6070(const struct ave_session *sess)
+ {
+ 	const struct ave_params *p = &sess->p;
+ 	bool hevc = p->codec == AVE_CODEC_HEVC;
+ 	unsigned int tiles = hevc ? 4 : AVE_6070_AVC_ENTROPY_TILES;
++	unsigned int sets = p->chroma_422 ? AVE_6070_HEVC_ENTROPY_SETS : AVE_ENTROPY_SETS;
+ 
+-	if (ave_6070_check_recon(sess) || ave_6070_check_buf(&sess->hdr))
++	if (ave_6070_check_recon(sess) || ave_6070_check_buf(&sess->hdr) ||
++	    (p->chroma_422 && !ave_6070_p210_slots_ok(sess)))
+ 		return -EINVAL;
+ 	if (ave_6070_check_buf(&sess->client_mem) ||
+ 	    sess->client_mem.size != AVE_6070_CLIENT_MEM_BYTES)
+@@ -243,7 +274,7 @@ static int ave_start_validate_6070(const struct ave_session *sess)
+ 		    ave_6070_check_buf(&sess->fixed[set]) ||
+ 		    ave_6070_check_buf(&sess->neighbour_fw[set]))
+ 			return -EINVAL;
+-	for (unsigned int set = 0; set < AVE_ENTROPY_SETS; set++)
++	for (unsigned int set = 0; set < sets; set++)
+ 		for (unsigned int tile = 0; tile < tiles; tile++)
+ 			if (ave_6070_check_buf(&sess->tile[set][tile]) ||
+ 			    ave_6070_check_buf(&sess->tile_aux[set][tile]))
+@@ -877,7 +908,7 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
+ 	ave_start_put32(cmd, l->codec_flags, hevc ? 0x2000002 : 2);
+ 	ave_start_put32(cmd, l->bit_depth, depth);
+ 	ave_start_put8(cmd, l->ref_compression, 1);
+-	/* Select unpacked 16-bit-per-sample 10-bit input (P010) on 6070. */
++	/* Select unpacked 16-bit containers for 10-bit input on 6070. */
+ 	ave_start_put8(cmd, l->pixel_packing, 1);
+ 	/* A reordered 6070 picture has two active references and needs both MEs. */
+ 	ave_start_put16(cmd, l->multi_me,
+@@ -1137,7 +1168,7 @@ int ave_build_start(struct ave_ctx *ctx, u8 *cmd, size_t len)
+ 	const struct ave_params *p = &sess->p;
+ 	const struct ave_fw_layout *fw = ave->layout;
+ 
+-	if (!fw->encode_ready || p->chroma_422)
++	if (!fw->encode_ready || (p->chroma_422 && !ave_422_session_ok(ctx->ave, p)))
+ 		return -EOPNOTSUPP;
+ 	if (len != fw->bytes[p->codec - 1][AVE_IMAGE_START] || !p->refs ||
+ 	    p->refs > AVE_MAX_REFS || !p->slots || p->slots > fw->max_slots)
+@@ -1174,7 +1205,7 @@ int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
+ 	dma_addr_t y = input;
+ 	u64 pts;
+ 
+-	if (!fw->encode_ready || p->chroma_422)
++	if (!fw->encode_ready || (p->chroma_422 && !ave_422_session_ok(ctx->ave, p)))
+ 		return -EOPNOTSUPP;
+ 	if (len != fw->bytes[p->codec - 1][AVE_IMAGE_PROCESS] ||
+ 	    slot >= p->slots || p->slots > fw->max_slots)
+@@ -1189,6 +1220,12 @@ int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
+ 	     ave_6070_check_buf(&s->meta) || ave_6070_check_buf(&s->aux) ||
+ 	     (l->retained_count && !sess->codec_state)))
+ 		return -EINVAL;
++	if (p->chroma_422 &&
++	    (input != s->p210_dma ||
++	     s->p210_extent < ave_raw_frame_bytes(p->stride, p->ch, true) ||
++	     !ave_p210_dma_range(input, s->p210_extent) ||
++	     !ave_6070_p210_slots_ok(sess)))
++		return -EINVAL;
+ 	ave_image_process(cmd, len, fw, p->codec);
+ 	if (fw->kind == AVE_LAYOUT_6070) {
+ 		for (unsigned int i = 0; i < l->retained_count; i++) {
+@@ -1270,7 +1307,7 @@ int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
+ 	}
+ 	ave_write_header(ctx, cmd, AVE_OP_PROCESS, fw->process_subtype + slot,
+ 			 0, ave_session_arg2(ctx));
+-	/* Input picture: NV12, chroma right after p->height luma lines. */
++	/* Linear semiplanar input, with UV immediately after the visible Y rows. */
+ 	ave_put64(cmd, l->y, y);
+ 	ave_put32(cmd, l->y + 8,
+ 		  fw->kind == AVE_LAYOUT_6070 ? p->stride : p->stride * p->height);
+diff --git a/drivers/media/platform/apple/ave/ave.h b/drivers/media/platform/apple/ave/ave.h
+index 5946e3c..c845f22 100644
+--- a/drivers/media/platform/apple/ave/ave.h
++++ b/drivers/media/platform/apple/ave/ave.h
+@@ -300,6 +300,7 @@ struct ave_dev {
+ 	struct ave_fw_segment data;
+ 	u32 text_crc;
+ 	u32 data_crc;
++	bool p210_opt_in; /* read-only module opt-in and T6001 machine match */
+ 	void *data_pristine;
+ 	bool data_dirty;
+ 	/* The last boot reached RUN but the firmware never posted its hello. */
+@@ -407,9 +408,9 @@ struct ave_params {
+ 	enum ave_codec codec;
+ 	u32 width, height; /* visible picture */
+ 	u32 cw, ch; /* coded size, multiples of 16 */
+-	u32 stride; /* NV12 or P010 line stride in bytes, both planes */
++	u32 stride; /* NV12, P010 or P210 line stride in bytes, both planes */
+ 	u32 sample_bytes; /* 1 for NV12, 2 for P010/P210 */
+-	bool chroma_422; /* linear input only; production sessions remain 4:2:0 */
++	bool chroma_422;
+ 	u32 mbs; /* 16x16 macroblocks */
+ 	u32 fps_num, fps_den; /* frames per second = num / den */
+ 	u32 fps_int; /* the same, rounded */
+@@ -433,12 +434,35 @@ struct ave_params {
+ 	bool speed; /* prioritize encoding speed over quality */
+ };
+ 
++static inline bool ave_422_supported(const struct ave_dev *ave)
++{
++	return ave->p210_opt_in && ave->layout == &ave_layout_6070_11_1 &&
++	       ave->text_crc == AVE_FW_TEXT_CRC_T6001_6070;
++}
++
++static inline bool ave_422_session_ok(const struct ave_dev *ave,
++				     const struct ave_params *p)
++{
++	return ave_422_supported(ave) && p->codec == AVE_CODEC_HEVC &&
++	       p->rc_mode == AVE_RC_CQ && p->bit_depth == 10 &&
++	       !p->bframes && p->reorder_off && p->refs == 2 && p->slots == 3 &&
++	       p->sample_bytes == 2 && p->width && p->height &&
++	       p->width <= 4096 && p->height <= 2304 &&
++	       IS_ALIGNED(p->width, 16) && IS_ALIGNED(p->height, 2) &&
++	       p->cw == p->width && p->ch == ALIGN(p->height, 16) &&
++	       p->stride >= 2 * p->width && p->stride <= 4 * 4096 &&
++	       IS_ALIGNED(p->stride, 64) &&
++	       p->coded_cap == ave_6070_hevc_422_coded_capacity(p->width, p->height);
++}
++
+ struct ave_slot {
+ 	struct ave_buf coded;
+ 	struct ave_buf meta;
+ 	struct ave_buf aux; /* H.264 per-frame buffer, HEVC slice headers */
+ 	struct ave_buf extra; /* counted layout: per-slot 16 KiB buffer */
+ 	struct ave_buf bounce; /* input copied to the encoder's stride */
++	dma_addr_t p210_dma; /* per-frame range checked by ave_sess_input() */
++	size_t p210_extent;
+ 	struct vb2_v4l2_buffer *src;
+ 	struct vb2_v4l2_buffer *dst; /* MCTF: the firmware writes the frame here */
+ 	struct ave_vb2_mem *input_mem; /* independent firmware mapping reference */
+@@ -465,6 +489,8 @@ struct ave_frame_result {
+ #define AVE_NEIGHBOUR_SETS 4
+ #define AVE_6070_LOWRES_RESULTS 4
+ #define AVE_6070_AVC_ENTROPY_TILES 2
++#define AVE_6070_HEVC_ENTROPY_SETS 2
++#define AVE_SHDR_BYTES (256 * 0x400)
+ 
+ /* H.265 QpBdOffsetY/C for 10-bit (6 * (10 - 8)). */
+ #define AVE_QP_BD_OFFSET_10 12
+diff --git a/drivers/media/platform/apple/ave/tests/boundary.h b/drivers/media/platform/apple/ave/tests/boundary.h
+index ca450e2..4d24491 100644
+--- a/drivers/media/platform/apple/ave/tests/boundary.h
++++ b/drivers/media/platform/apple/ave/tests/boundary.h
+@@ -3,6 +3,7 @@
+ struct ave_dev {
+ 	struct ave_ctx *sessions[AVE_MAX_SESSIONS];
+ 	u32 next_client, text_crc, data_crc;
++	bool p210_opt_in;
+ 	dma_addr_t extra0_dma;
+ 	const struct ave_fw_layout *layout;
+ 	const struct ave_variant *variant;
+@@ -18,24 +19,141 @@ struct ave_dev {
+ 	u32 mctf_pool_changed;
+ };
+ 
++#ifdef TEST_AVE6070_PARAMS
++/* V4L2 boundary values used by the format and session code under test. */
++#define test_fourcc(a, b, c, d) ((a) | ((b) << 8) | ((c) << 16) | ((d) << 24))
++#define V4L2_PIX_FMT_NV12 test_fourcc('N', 'V', '1', '2')
++#define V4L2_PIX_FMT_P010 test_fourcc('P', '0', '1', '0')
++#define V4L2_PIX_FMT_P210 test_fourcc('P', '2', '1', '0')
++#define V4L2_PIX_FMT_HEVC test_fourcc('H', 'E', 'V', 'C')
++#define V4L2_PIX_FMT_H264 test_fourcc('H', '2', '6', '4')
++#define V4L2_FIELD_NONE 1
++#define V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE 0
++#define V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE 1
++#define V4L2_MPEG_VIDEO_H264_PROFILE_HIGH 4
++#define V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10 2
++#define V4L2_MPEG_VIDEO_BITRATE_MODE_VBR 0
++#define V4L2_MPEG_VIDEO_BITRATE_MODE_CBR 1
++#define V4L2_MPEG_VIDEO_BITRATE_MODE_CQ 2
++#define SZ_64K (64U * 1024)
++#define SZ_32M (32U * SZ_1M)
++#define SZ_64M (64U * SZ_1M)
++#define rounddown_pow_of_two(x) (1UL << (8 * sizeof(unsigned long) - 1 - __builtin_clzl(x)))
++#define min(a, b) ((a) < (b) ? (a) : (b))
++#define min_t(t, a, b) min((t)(a), (t)(b))
++#define clamp_t(t, x, lo, hi) min_t(t, max_t(t, x, lo), hi)
++#define rounddown(x, a) ((x) - (x) % (a))
++#define round_down(x, a) rounddown(x, a)
++#define DIV_ROUND_UP_ULL(x, a) DIV_ROUND_UP(x, a)
++#define DIV_ROUND_CLOSEST(x, a) (((x) + (a) / 2) / (a))
++
++struct v4l2_pix_format_mplane {
++	u32 width, height, pixelformat, num_planes, field;
++	u32 colorspace, xfer_func, ycbcr_enc, quantization;
++	struct { u32 bytesperline, sizeimage, reserved[3]; } plane_fmt[1];
++	u8 reserved[7];
++};
++
++#define V4L2_COLORSPACE_DEFAULT 0
++#define V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN 0
++#define V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE 9
++#define V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE 10
++#define V4L2_TYPE_IS_OUTPUT(type) ((type) == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
++#define PAGE_ALIGN(x) ALIGN(x, 16384UL)
++#define clamp(x, lo, hi) clamp_t(typeof(x), x, lo, hi)
++struct v4l2_format {
++	u32 type;
++	struct { struct v4l2_pix_format_mplane pix_mp; } fmt;
++};
++
++struct vb2_queue { bool busy; u32 type; unsigned int count; void *drv_priv; };
++struct device;
++struct v4l2_m2m_ctx { struct vb2_queue output, capture; };
++struct v4l2_ctrl { s32 val; bool locked, active; };
++
++static struct vb2_queue *v4l2_m2m_get_vq(struct v4l2_m2m_ctx *m2m, u32 type)
++{
++	return type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE ? &m2m->output : &m2m->capture;
++}
++static bool vb2_is_busy(struct vb2_queue *q) { return q->busy; }
++static unsigned int vb2_get_num_buffers(struct vb2_queue *q) { return q->count; }
++static void *vb2_get_drv_priv(struct vb2_queue *q) { return q->drv_priv; }
++static void v4l2_ctrl_lock(struct v4l2_ctrl *c) { assert(!c->locked); c->locked = true; }
++static void v4l2_ctrl_unlock(struct v4l2_ctrl *c) { assert(c->locked); c->locked = false; }
++static void v4l2_ctrl_activate(struct v4l2_ctrl *c, bool active)
++{
++	assert(c->locked);
++	c->active = active;
++}
++static s32 v4l2_ctrl_g_ctrl(struct v4l2_ctrl *c) { assert(!c->locked); return c->val; }
++static int v4l2_ctrl_s_ctrl(struct v4l2_ctrl *c, s32 val)
++{
++	assert(!c->locked);
++	c->val = val;
++	return 0;
++}
++
++#endif
++
+ struct ave_ctx {
+ 	struct ave_dev *ave;
+ 	struct ave_session *sess;
+ 	int ready;
++#ifdef TEST_AVE6070_PARAMS
++	struct v4l2_pix_format_mplane src_fmt, dst_fmt;
++	struct { struct v4l2_m2m_ctx *m2m_ctx; } fh;
++	struct v4l2_ctrl *hevc_profile_ctrl;
++	bool hevc_profile_auto;
++	struct { u32 numerator, denominator; } timeperframe;
++	u32 h264_profile, hevc_profile, h264_level, hevc_level;
++	s32 h264_min_qp, h264_max_qp, hevc_min_qp, hevc_max_qp;
++	u32 b_frames, gop_size, bitrate, bitrate_peak, bitrate_mode, quality;
++	bool prioritize_speed;
++#endif
+ };
+ 
++#ifdef TEST_AVE6070_PARAMS
++struct file { struct ave_ctx *ctx; };
++static struct ave_ctx *ave_file_to_ctx(struct file *file) { return file->ctx; }
++#endif
++
+ struct vb2_v4l2_buffer {
+-	struct vb2_buffer { int unused; } vb2_buf;
++	struct vb2_buffer {
++#ifdef TEST_AVE6070_PARAMS
++		struct { u32 data_offset; } planes[1];
++		u64 dma;
++		size_t size, payload;
++#else
++		int unused;
++#endif
++	} vb2_buf;
+ };
+ 
++#ifdef TEST_AVE6070_PARAMS
++static size_t vb2_plane_size(struct vb2_buffer *vb, unsigned int p) { return vb->size; }
++static size_t vb2_get_plane_payload(struct vb2_buffer *vb, unsigned int p) { return vb->payload; }
++static dma_addr_t vb2_dma_contig_plane_dma_addr(struct vb2_buffer *vb, unsigned int p)
++{
++	return vb->dma;
++}
++#define dev_info_ratelimited(...) test_log(__VA_ARGS__)
++#endif
++
+ static struct ave_vb2_mem *ave_vb2_get(struct vb2_buffer *vb) { return NULL; }
+ static void ave_vb2_put(void *mem) { assert(!mem); }
+ 
++#ifdef TEST_AVE6070_PARAMS
++static u8 wire[0x32dc8 + 32]; /* Also fits the 6070 HEVC Start image. */
++#else
+ static u8 wire[0x1c000 + 32];
++#endif
+ static size_t wire_len;
+ static unsigned int submissions;
+ static u64 next_dma = 0x10002000000ULL;
+ static unsigned int alloc_count, free_count;
++#ifdef TEST_AVE422
++static size_t test_dma_pages, test_iova_envelope;
++#endif
+ static void ave_free(struct ave_dev *ave, struct ave_buf *buf)
+ {
+ 	if (buf->cpu)
+@@ -49,6 +167,10 @@ static int ave_alloc_padded(struct ave_dev *ave, struct ave_buf *buf,
+ 	assert(size);
+ 	buf->size = size;
+ 	buf->alloc = ALIGN(max(size, alloc), SZ_16K);
++#ifdef TEST_AVE422
++	test_dma_pages += buf->alloc;
++	test_iova_envelope += roundup_pow_of_two(buf->alloc);
++#endif
+ 	buf->dma = next_dma;
+ 	next_dma += ALIGN(buf->alloc, 0x100000);
+ 	buf->attrs = attrs;
+diff --git a/drivers/media/platform/apple/ave/tests/input-boundary.h b/drivers/media/platform/apple/ave/tests/input-boundary.h
+index b4a6275..1f32bdd 100644
+--- a/drivers/media/platform/apple/ave/tests/input-boundary.h
++++ b/drivers/media/platform/apple/ave/tests/input-boundary.h
+@@ -16,6 +16,7 @@ enum vb2_memory { VB2_MEMORY_MMAP = 1, VB2_MEMORY_DMABUF = 4 };
+ 
+ struct vb2_plane {
+ 	void *mem;
++	dma_addr_t test_dma;
+ 	unsigned int bytesused, length, data_offset;
+ };
+ 
+@@ -44,7 +45,7 @@ static void *vb2_plane_vaddr(struct vb2_buffer *vb, unsigned int p)
+ 
+ static dma_addr_t vb2_dma_contig_plane_dma_addr(struct vb2_buffer *vb, unsigned int p)
+ {
+-	return (uintptr_t)vb->planes[p].mem;
++	return vb->planes[p].test_dma ?: (uintptr_t)vb->planes[p].mem;
+ }
+ 
+ struct device { int unused; };
+diff --git a/drivers/media/platform/apple/ave/tests/input-test.c b/drivers/media/platform/apple/ave/tests/input-test.c
+index 1d7974d..5c4d70a 100644
+--- a/drivers/media/platform/apple/ave/tests/input-test.c
++++ b/drivers/media/platform/apple/ave/tests/input-test.c
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * ave_sess_input() hands the encoder one DART address per frame. The
+- * encoder reads p->ch luma lines from it and p->ch / 2 chroma lines from
++ * encoder reads p->ch luma lines and the format's coded chroma rows from
+  * p->height lines further on (ave_build_process()). Every accepted address
+  * must have all of that inside the OUTPUT buffer or the slot's bounce copy,
+  * for any data_offset and payload vb2 lets through
+@@ -104,6 +104,10 @@ static int submit(struct vb2_v4l2_buffer *b, unsigned int off, unsigned int used
+ 	ret = ave_sess_input(&ctx, 0, b, &input);
+ 	if (ret)
+ 		return ret;
++	if (pl->test_dma) {
++		assert(input >= pl->test_dma && input - pl->test_dma < pl->length);
++		input = (uintptr_t)pl->mem + (input - pl->test_dma);
++	}
+ 	if (!inside(input, encoder_extent(), pl->mem, pl->length) &&
+ 	    !inside(input, encoder_extent(), bounce->cpu, bounce->size)) {
+ 		fprintf(stderr,
+@@ -232,29 +236,44 @@ int main(void)
+ 	packed(VB2_MEMORY_DMABUF, 128, false);
+ 	packed_any_offset(VB2_MEMORY_MMAP);
+ 	packed_any_offset(VB2_MEMORY_DMABUF);
+-	/* Host-only P210: full-height UV, 16-bit containers, padded stride. */
+-	geometry(100, 60);
+-	sess.p.sample_bytes = 2;
+-	sess.p.chroma_422 = true;
+-	sess.p.stride = ALIGN(sess.p.width * 2, 64);
+-	assert(sizeimage() == 32768);
+-	assert(ave_raw_frame_bytes(7680, 2160, true) == 33177600);
+-	assert(ave_raw_frame_bytes(7680, 2160, false) == 24883200);
+-	offset_with_room(VB2_MEMORY_MMAP);
+-	offset_with_room(VB2_MEMORY_DMABUF);
+-	packed(VB2_MEMORY_MMAP, 0, true);
+-	packed(VB2_MEMORY_DMABUF, 0, false);
+-	packed_any_offset(VB2_MEMORY_MMAP);
+-	packed_any_offset(VB2_MEMORY_DMABUF);
+-	/* A 4:2:0-sized payload cannot back a full-height 4:2:2 frame. */
+-	{
+-		struct vb2_v4l2_buffer *shortbuf =
+-			buffer(VB2_MEMORY_DMABUF, sizeimage() * 3 / 4);
++	/* P210 uses the negotiated stride and a 16 KiB-aligned direct address. */
++	for (unsigned int i = 0; i < 3; i++) {
++		static const u32 geometry_422[][2] = {
++			{ 640, 480 }, { 1920, 1080 }, { 3840, 2160 },
++		};
++		struct vb2_v4l2_buffer *b;
++		size_t visible;
++
++		geometry(geometry_422[i][0], geometry_422[i][1]);
++		sess.p.sample_bytes = 2;
++		sess.p.chroma_422 = true;
++		sess.p.stride = ALIGN(sess.p.width * 2, 64);
++		visible = ave_raw_frame_bytes(sess.p.stride, sess.p.height, true);
++		b = buffer(VB2_MEMORY_DMABUF, sizeimage() + SZ_16K);
++		b->vb2_buf.planes[0].test_dma = 0x10000000;
++		u8 *uv = (u8 *)b->vb2_buf.planes[0].mem + SZ_16K +
++			 (size_t)sess.p.stride * sess.p.height;
++
++		for (u32 row = 0; row < sess.p.height; row++)
++			for (u32 x = 0; x < 2 * sess.p.width; x += 4) {
++				put_unaligned_le16((row & 1 ? 768 : 256) << 6,
++						   uv + row * sess.p.stride + x);
++				put_unaligned_le16(512 << 6, uv + row * sess.p.stride + x + 2);
++			}
++		assert(!submit(b, SZ_16K, SZ_16K + visible));
++		for (u32 row = 0; row < sess.p.height; row++)
++			assert(get_unaligned_le32(uv + row * sess.p.stride) ==
++			       ((512U << 22) | ((row & 1 ? 768U : 256U) << 6)));
++		assert(submit(b, SZ_16K, SZ_16K + visible - 1) == -EINVAL);
++		assert(submit(b, 64, 64 + visible) == -EINVAL);
++		put(b);
+ 
+-		assert(submit(shortbuf, 0, sizeimage() * 3 / 4) == -EINVAL);
+-		put(shortbuf);
++		b = buffer(VB2_MEMORY_MMAP, sizeimage() - 1);
++		b->vb2_buf.planes[0].test_dma = 0x10000000;
++		assert(submit(b, 0, visible - (visible == sizeimage())) == -EINVAL);
++		put(b);
+ 	}
+-	puts("ok: host-only P210 geometry and input bounds");
++	puts("ok: P210 direct mapped input and DMA bounds at 480p, 1080p and 2160p");
+ 	assert(!dma_allocs && jiffies);
+ 	puts("ok: OUTPUT data_offset sweep (MMAP, DMABUF), offset with room, packed repack at any offset");
+ 	return 0;
+diff --git a/drivers/media/platform/apple/ave/tests/run-input.py b/drivers/media/platform/apple/ave/tests/run-input.py
+index a7832ce..0b6791f 100644
+--- a/drivers/media/platform/apple/ave/tests/run-input.py
++++ b/drivers/media/platform/apple/ave/tests/run-input.py
+@@ -24,11 +24,13 @@ def main():
+     sizes = (src / 'ave-sizes.h').read_text()
+     code += function(sizes, 'ave_raw_chroma_rows')
+     code += function(sizes, 'ave_raw_frame_bytes')
++    code += function(sizes, 'ave_p210_dma_range')
+     code += function((src / 'ave-fw.c').read_text(), 'ave_free')
+     code += function((src / 'ave-fw.c').read_text(), 'ave_alloc_padded')
+     code += function((src / 'ave-fw.c').read_text(), 'ave_alloc')
+     sess = (src / 'ave-sess.c').read_text()
+     code += function(sess, 'ave_note_copy')
++    code += function(sess, 'ave_sess_input_p210')
+     code += function(sess, 'ave_sess_input')
+     code += (here / 'input-test.c').read_text()
+     with tempfile.TemporaryDirectory(prefix='ave-input-') as tmp:
+diff --git a/drivers/media/platform/apple/ave/tests/run.py b/drivers/media/platform/apple/ave/tests/run.py
+index 4c9bea7..d4760af 100644
+--- a/drivers/media/platform/apple/ave/tests/run.py
++++ b/drivers/media/platform/apple/ave/tests/run.py
+@@ -31,7 +31,7 @@ def source(text):
+     return re.sub(r'^#include .*\n', '', text, flags=re.M)
+ 
+ 
+-def build(src, out, baseline):
++def build(src, out, baseline, compare6070=False):
+     header = (src / 'ave.h').read_text()
+     per_abi = (src / 'ave-writer.c').exists()
+     has_layout = (src / 'ave-layout.h').exists()
+@@ -57,7 +57,8 @@ def build(src, out, baseline):
+     # Later firmware builds; an older baseline does not define them.
+     for name in ('AVE_MCTF_BUFS', 'AVE_MCTF_IN_BUFS',
+                  'AVE_MCTF_OUT_BUFS', 'AVE_MCTF_POOL_LENT', 'AVE_MCTF_POOL_READY',
+-                 'AVE_QP_BD_OFFSET_10'):
++                 'AVE_QP_BD_OFFSET_10', 'AVE_6070_HEVC_ENTROPY_SETS',
++                 'AVE_SHDR_BYTES'):
+         m = re.search(r'^#define ' + name + r'\s+[^\n]+', header, re.M)
+         if m:
+             code += m[0] + '\n'
+@@ -81,7 +82,16 @@ def build(src, out, baseline):
+         code += source((src / 'ave-layout.c').read_text())
+     code += source((src / 'ave-regs.h').read_text())
+     code += source((src / 'ave-sizes.h').read_text())
++    has_ave422 = 'static inline bool ave_422_supported' in header
++    ave422 = has_ave422 and not baseline
++    if ave422 or compare6070:
++        code = '#define TEST_AVE6070_PARAMS 1\n' + code
+     code += (Path(__file__).parent / 'boundary.h').read_text()
++    if ave422:
++        code = '#define TEST_AVE422 1\n' + code
++    if has_ave422:
++        for name in ('ave_422_supported', 'ave_422_session_ok'):
++            code += function(header, name)
+     code += source((src / 'ave-image.c').read_text())
+     if per_abi:
+         code += source((src / 'ave-writer.c').read_text())
+@@ -103,6 +113,27 @@ def build(src, out, baseline):
+         if per_abi:
+             code += function(fw, 'ave_fw_check_boot')
+         code += function(fw, 'ave_fw_check_build')
++    if ave422 or compare6070:
++        v4l2 = (src / 'ave-v4l2.c').read_text()
++        code += declaration(session, 'ave_level')
++        for name in ('ave_h264_levels', 'ave_hevc_levels', 'ave_cq_qp'):
++            code += re.search(r'^static const [^\n]+ ' + name +
++                              r'\[[^\n]*? = \{.*?^\};', session, re.M | re.S)[0] + '\n'
++        code += function(v4l2, 'ave_ctx_codec')
++        for name in ('ave_pick_level', 'ave_cq_initial_qp', 'ave_sess_params'):
++            code += function(session, name)
++        if ave422:
++            code += re.search(r'^static const u32 ave_coded_fmts\[\] = \{.*?^\};',
++                              v4l2, re.M | re.S)[0] + '\n'
++            for name in ('MIN_W', 'MIN_H', 'MAX_W', 'MAX_H', 'STEP', 'OUTPUT_BUDGET',
++                         'STRIDE_ALIGN', 'HEVC_MAX_SAMPLES', 'CAPTURE_BUDGET', 'MAX_QUEUE_BUFS'):
++                code += re.search(r'^#define AVE_' + name + r'\s+[^\n]+', v4l2, re.M)[0] + '\n'
++            for name in ('ave_fmt_listed', 'ave_main10_supported', 'ave_raw_fmt_ok',
++                         'ave_clamp_size', 'ave_fill_raw', 'ave_fill_coded',
++                         'ave_try_fmt_cap', 'ave_try_fmt_out', 'ave_sync_hevc_profile',
++                         'ave_s_fmt_cap', 'ave_s_fmt_out', 'ave_queue_setup'):
++                code += function(v4l2, name)
++            code += function(session, 'ave_sess_input_p210')
+     code += (Path(__file__).parent / 'test.c').read_text()
+     out.mkdir(parents=True, exist_ok=True)
+     (out / 'host.c').write_text(code)
+@@ -110,6 +141,8 @@ def build(src, out, baseline):
+                     '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
+                     # host.c pastes whole driver files: helpers the tests don't call are fine.
+                     '-Wno-unused-function',
++                    # Patch 0003's pre-depth QP comparison has mixed signedness.
++                    *(['-Wno-sign-compare'] if compare6070 and not has_ave422 else []),
+                     '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+                     str(out / 'host.c'), '-o', str(out / 'ave-test')], check=True)
+     return out / 'ave-test'
+diff --git a/drivers/media/platform/apple/ave/tests/test.c b/drivers/media/platform/apple/ave/tests/test.c
+index ef1e240..d786c1a 100644
+--- a/drivers/media/platform/apple/ave/tests/test.c
++++ b/drivers/media/platform/apple/ave/tests/test.c
+@@ -247,6 +247,287 @@ static void facts(void)
+ }
+ #endif
+ 
++#ifdef TEST_AVE6070_PARAMS
++/* Emit production command bytes for comparison against a patch 0003 checkout. */
++static void ave6070_420_matrix(struct ave_ctx *ctx)
++{
++	static const u32 sizes[][2] = { { 640, 480 }, { 1920, 1080 }, { 3840, 2160 } };
++	static const u32 qp[][2] = { { 0, 51 }, { 16, 35 }, { 51, 12 }, { 51, 51 } };
++	struct ave_session *sess = ctx->sess;
++	const struct ave_fw_layout *fw = &ave_layout_6070_11_1;
++	size_t slen = fw->bytes[1][AVE_IMAGE_START];
++	size_t plen = fw->bytes[1][AVE_IMAGE_PROCESS];
++	u8 *start_cmd = malloc(slen), *cmd = malloc(plen);
++
++	assert(start_cmd && cmd);
++	ctx->ave->layout = fw;
++	ctx->ave->text_crc = AVE_FW_TEXT_CRC_T6001_6070;
++	ctx->timeperframe.numerator = 1;
++	ctx->timeperframe.denominator = 30;
++	ctx->bitrate = 4000000;
++	ctx->bitrate_mode = V4L2_MPEG_VIDEO_BITRATE_MODE_CQ;
++	ctx->quality = 50;
++	ctx->gop_size = 30;
++	for (unsigned int fmt = 0; fmt < 3; fmt++) {
++		bool hevc = fmt != 0;
++		bool ten = fmt == 2;
++
++		slen = fw->bytes[hevc][AVE_IMAGE_START];
++		plen = fw->bytes[hevc][AVE_IMAGE_PROCESS];
++		ctx->dst_fmt.pixelformat = hevc ? V4L2_PIX_FMT_HEVC : V4L2_PIX_FMT_H264;
++		ctx->h264_profile = V4L2_MPEG_VIDEO_H264_PROFILE_HIGH;
++		ctx->src_fmt.pixelformat = ten ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_NV12;
++		ctx->hevc_profile = ten ? V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10 : 0;
++		for (unsigned int i = 0; i < ARRAY_SIZE(sizes); i++) {
++			ctx->src_fmt.width = sizes[i][0];
++			ctx->src_fmt.height = sizes[i][1];
++			ctx->src_fmt.plane_fmt[0].bytesperline = ALIGN(sizes[i][0] << ten, 64);
++			for (unsigned int mode = 0; mode < 2; mode++) {
++				ctx->b_frames = mode ? 3 : 0;
++				for (unsigned int q = 0; q < ARRAY_SIZE(qp); q++) {
++					s32 min_qp = (s32)min(qp[q][0], qp[q][1]) -
++						     (ten ? AVE_QP_BD_OFFSET_10 : 0);
++
++					ctx->h264_min_qp = ctx->hevc_min_qp = qp[q][0];
++					ctx->h264_max_qp = ctx->hevc_max_qp = qp[q][1];
++					next_dma = 0x10000000;
++					assert(!ave_sess_params(ctx, &sess->p));
++					assert(sess->p.min_qp == min(min_qp, (s32)sess->p.max_qp));
++					assert(!ave_sess_alloc(ctx->ave, sess));
++					assert(!ave_build_start(ctx, start_cmd, slen));
++					assert(fwrite(start_cmd, 1, slen, stdout) == slen);
++					for (unsigned int frame = 0; frame < 3; frame++) {
++						sess->frames = frame;
++						assert(!ave_build_process(ctx, cmd, plen, frame,
++									 0x80000000, sess->p.bitrate,
++									 false, false));
++						assert(fwrite(cmd, 1, plen, stdout) == plen);
++					}
++					ave_sess_free_bufs(ctx->ave, sess);
++					memset(sess, 0, sizeof(*sess));
++					assert(alloc_count == free_count);
++				}
++			}
++		}
++	}
++	free(cmd);
++	free(start_cmd);
++}
++#endif
++
++#ifdef TEST_AVE422
++static void ave422_negotiate(struct ave_ctx *ctx)
++{
++	struct ave_dev *dev = ctx->ave;
++	struct file file = { .ctx = ctx };
++	struct v4l2_ctrl profile = { .active = true };
++	struct v4l2_m2m_ctx m2m = {};
++	struct v4l2_format raw = {
++		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
++		.fmt.pix_mp = { .width = 639, .height = 480, .pixelformat = V4L2_PIX_FMT_P210 },
++	};
++	struct v4l2_format cap = {
++		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
++		.fmt.pix_mp = { .width = 1920, .height = 1080, .pixelformat = V4L2_PIX_FMT_HEVC },
++	};
++
++	dev->layout = &ave_layout_6070_11_1;
++	dev->text_crc = AVE_FW_TEXT_CRC_T6001_6070;
++	ctx->fh.m2m_ctx = &m2m;
++	ctx->hevc_profile_ctrl = &profile;
++	ctx->src_fmt.pixelformat = V4L2_PIX_FMT_NV12;
++	assert(ave_s_fmt_cap(&file, NULL, &cap) == 0);
++	assert(ave_try_fmt_out(&file, NULL, &raw) == -EINVAL);
++	dev->p210_opt_in = true;
++	assert(ave_try_fmt_out(&file, NULL, &raw) == 0);
++	assert(raw.fmt.pix_mp.width == 640 && ctx->src_fmt.pixelformat == V4L2_PIX_FMT_NV12);
++	ctx->b_frames = 3;
++	assert(ave_s_fmt_out(&file, NULL, &raw) == -EOPNOTSUPP);
++	ctx->b_frames = 0;
++	m2m.output.busy = true;
++	assert(ave_s_fmt_out(&file, NULL, &raw) == -EBUSY);
++	m2m.output.busy = false;
++	m2m.capture.busy = true;
++	assert(ave_s_fmt_out(&file, NULL, &raw) == -EBUSY);
++	assert(ctx->src_fmt.pixelformat == V4L2_PIX_FMT_NV12 && profile.active);
++	m2m.capture.busy = false;
++	assert(ave_s_fmt_out(&file, NULL, &raw) == 0);
++	assert(ctx->src_fmt.pixelformat == V4L2_PIX_FMT_P210 && !profile.active);
++	assert(ctx->dst_fmt.width == 640 && ctx->dst_fmt.height == 480);
++	struct vb2_queue q = { .type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, .drv_priv = ctx };
++	unsigned int nbufs = 16, nplanes = 0, plane_size[1];
++
++	assert(ave_queue_setup(&q, &nbufs, &nplanes, plane_size, NULL) == 0);
++	assert(nbufs == 16 && nplanes == 1 && plane_size[0] == 1228800);
++	plane_size[0] = 2 * SZ_1M + 1;
++	assert(ave_queue_setup(&q, &nbufs, &nplanes, plane_size, NULL) == -EINVAL);
++
++
++	assert(ave_try_fmt_cap(&file, NULL, &cap) == 0);
++	assert(cap.fmt.pix_mp.width == 640 && cap.fmt.pix_mp.height == 480);
++	m2m.capture.busy = true;
++	assert(ave_s_fmt_cap(&file, NULL, &cap) == -EBUSY);
++	raw.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_P010;
++	assert(ave_s_fmt_out(&file, NULL, &raw) == -EBUSY);
++	assert(!profile.active);
++	m2m.capture.busy = false;
++
++	cap.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_H264;
++	m2m.output.busy = true;
++	assert(ave_s_fmt_cap(&file, NULL, &cap) == -EBUSY);
++	m2m.output.busy = false;
++	assert(ave_s_fmt_cap(&file, NULL, &cap) == 0);
++	assert(ctx->src_fmt.pixelformat == V4L2_PIX_FMT_NV12 && profile.active);
++	puts("ok: P210 ioctl negotiation, busy queues and profile activation");
++	ctx->hevc_profile_ctrl = NULL;
++	ctx->fh.m2m_ctx = NULL;
++	dev->p210_opt_in = false;
++}
++
++static void ave422_enabled(struct ave_ctx *ctx)
++{
++	static const struct {
++		u32 w, h, recon, entropy, coded;
++	} cases[] = {
++		{ 640, 480, 830976, 983040, 1736704 },
++		{ 1920, 1080, 5534208, 6266880, 9338880 },
++		{ 3840, 2160, 21676032, 25067520, 37355520 },
++	};
++	struct ave_dev *dev = ctx->ave;
++	struct ave_session *sess = ctx->sess;
++	const struct ave_fw_layout *fw = &ave_layout_6070_11_1;
++	const struct ave_proc_layout *pl = &fw->process[1];
++	size_t slen = fw->bytes[1][AVE_IMAGE_START];
++	size_t plen = fw->bytes[1][AVE_IMAGE_PROCESS];
++	u8 *start_cmd = malloc(slen), *cmd = malloc(plen);
++
++	assert(start_cmd && cmd);
++	next_dma = 0x10000000;
++	dev->layout = fw;
++	dev->text_crc = AVE_FW_TEXT_CRC_T6001_6070;
++	assert(!ave_raw_fmt_ok(dev, V4L2_PIX_FMT_HEVC, V4L2_PIX_FMT_P210));
++	dev->p210_opt_in = true;
++	dev->text_crc ^= 1;
++	assert(!ave_raw_fmt_ok(dev, V4L2_PIX_FMT_HEVC, V4L2_PIX_FMT_P210));
++	dev->text_crc ^= 1;
++	dev->layout = &ave_layout_9003_78_0;
++	assert(!ave_raw_fmt_ok(dev, V4L2_PIX_FMT_HEVC, V4L2_PIX_FMT_P210));
++	dev->layout = fw;
++	assert(!ave_raw_fmt_ok(dev, V4L2_PIX_FMT_H264, V4L2_PIX_FMT_P210));
++	assert(ave_raw_fmt_ok(dev, V4L2_PIX_FMT_HEVC, V4L2_PIX_FMT_P210));
++
++	ctx->timeperframe.numerator = 1;
++	ctx->timeperframe.denominator = 30;
++	ctx->bitrate = 4000000;
++	ctx->quality = 50;
++	ctx->gop_size = 30;
++	ctx->hevc_max_qp = 51;
++	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
++		struct ave_params *p = &sess->p;
++		struct vb2_v4l2_buffer src = { .vb2_buf.dma = 0x80000000 };
++		struct vb2_buffer *input = &src.vb2_buf;
++		dma_addr_t dma;
++		size_t saved;
++
++		ctx->src_fmt = (struct v4l2_pix_format_mplane) {
++			.width = cases[i].w, .height = cases[i].h, .pixelformat = V4L2_PIX_FMT_P210,
++		};
++		ctx->dst_fmt = ctx->src_fmt;
++		ctx->dst_fmt.pixelformat = V4L2_PIX_FMT_HEVC;
++		ave_fill_raw(dev, &ctx->src_fmt, V4L2_PIX_FMT_HEVC);
++		ave_fill_coded(&ctx->dst_fmt, true);
++		assert(ctx->src_fmt.plane_fmt[0].bytesperline == cases[i].w * 2);
++		assert(ctx->src_fmt.plane_fmt[0].sizeimage == 4 * cases[i].w * ALIGN(cases[i].h, 16));
++		assert(ctx->dst_fmt.plane_fmt[0].sizeimage == cases[i].coded + SZ_64K);
++		struct v4l2_pix_format_mplane wide_stride = ctx->src_fmt;
++
++		wide_stride.plane_fmt[0].bytesperline = 4 * 4096;
++		ave_fill_raw(dev, &wide_stride, V4L2_PIX_FMT_HEVC);
++		assert(roundup_pow_of_two(wide_stride.plane_fmt[0].sizeimage) *
++		       (AVE_MAX_SLOTS + 1) <= AVE_OUTPUT_BUDGET);
++		ctx->bitrate_mode = V4L2_MPEG_VIDEO_BITRATE_MODE_CBR;
++		assert(ave_sess_params(ctx, p) == -EOPNOTSUPP);
++		ctx->bitrate_mode = V4L2_MPEG_VIDEO_BITRATE_MODE_CQ;
++		ctx->b_frames = 3;
++		assert(ave_sess_params(ctx, p) == -EOPNOTSUPP);
++		ctx->b_frames = 0;
++		ctx->dst_fmt.plane_fmt[0].sizeimage--;
++		assert(ave_sess_params(ctx, p) == -EINVAL);
++		ctx->dst_fmt.plane_fmt[0].sizeimage++;
++		assert(ave_sess_params(ctx, p) == 0);
++		assert(p->chroma_422 && p->bit_depth == 10 && p->coded_cap == cases[i].coded);
++		p->bframes = true;
++		assert(ave_sess_alloc(dev, sess) == -EOPNOTSUPP);
++		p->bframes = false;
++		test_dma_pages = test_iova_envelope = 0;
++		assert(ave_sess_alloc(dev, sess) == 0);
++		p->bframes = true;
++		assert(ave_build_start(ctx, start_cmd, slen) == -EOPNOTSUPP);
++		assert(ave_build_process(ctx, cmd, plen, 0, 0x80000000, p->bitrate,
++					 false, false) == -EOPNOTSUPP);
++		p->bframes = false;
++		assert(sess->ref_a[0].size == cases[i].recon);
++		assert(sess->tile[0][0].size == cases[i].entropy);
++		assert(!sess->tile[AVE_6070_HEVC_ENTROPY_SETS][0].dma);
++		assert(ave_build_start(ctx, start_cmd, slen) == 0);
++		assert(get_unaligned_le32(start_cmd + 0x105d0) == 4);
++		assert(get_unaligned_le32(start_cmd + 0x248c8) == 2);
++
++		input->size = ctx->src_fmt.plane_fmt[0].sizeimage;
++		input->payload = input->size;
++		dma_addr_t address = input->dma;
++
++		input->dma = (1ULL << 32) - SZ_16K;
++		assert(ave_sess_input_p210(&sess->slot[0], input, p, &dma) == -EINVAL);
++		input->dma = address;
++		input->payload = input->size + 1;
++		assert(ave_sess_input_p210(&sess->slot[0], input, p, &dma) == -EINVAL);
++		input->payload = 2 * p->stride * p->height;
++		assert(ave_sess_input_p210(&sess->slot[0], input, p, &dma) == 0);
++		memset(cmd, 0xa5, plen);
++		assert(ave_build_process(ctx, cmd, plen, 0, dma + SZ_16K, p->bitrate,
++					 false, false) == -EINVAL);
++		saved = sess->tile_aux[AVE_6070_HEVC_ENTROPY_SETS - 1][3].alloc;
++		sess->tile_aux[AVE_6070_HEVC_ENTROPY_SETS - 1][3].alloc = cases[i].entropy - 1;
++		assert(ave_build_start(ctx, start_cmd, slen) == -EINVAL);
++		assert(ave_build_process(ctx, cmd, plen, 0, dma, p->bitrate, false, false) == -EINVAL);
++		sess->tile_aux[AVE_6070_HEVC_ENTROPY_SETS - 1][3].alloc = saved;
++		sess->slot[0].coded.size--;
++		assert(ave_build_start(ctx, start_cmd, slen) == -EINVAL);
++		assert(ave_build_process(ctx, cmd, plen, 0, dma, p->bitrate, false, false) == -EINVAL);
++		sess->slot[0].coded.size++;
++		sess->ref_a[0].alloc = cases[i].recon - 1;
++		assert(ave_build_start(ctx, start_cmd, slen) == -EINVAL);
++		assert(ave_build_process(ctx, cmd, plen, 0, dma, p->bitrate, false, false) == -EINVAL);
++		sess->ref_a[0].alloc = ALIGN(cases[i].recon, SZ_16K);
++		for (size_t n = 0; n < plen; n++)
++			assert(cmd[n] == 0xa5);
++
++		assert(ave_cmd_start(ctx) == 0);
++		assert(ave_cmd_process(ctx, 0, &src, dma, p->bitrate, false, false) == 0);
++		assert(get_unaligned_le64(wire + pl->y) == dma);
++		assert(get_unaligned_le64(wire + pl->uv) == dma + p->stride * p->height);
++		assert(get_unaligned_le32(wire + pl->coded_cap) == p->coded_cap);
++		assert(sess->slot[0].p210_dma == 0 && sess->slot[0].p210_extent == 0);
++		assert(ave_build_process(ctx, cmd, plen, 0, dma, p->bitrate, false, false) == -EINVAL);
++		input->dma += SZ_16K;
++		assert(ave_sess_input_p210(&sess->slot[1], input, p, &dma) == 0);
++		assert(ave_cmd_process(ctx, 1, &src, dma, p->bitrate, false, false) == 0);
++		assert(get_unaligned_le64(wire + pl->list0_recon.luma_metadata) == sess->ref_a[0].dma);
++		assert(get_unaligned_le64(wire + pl->current_recon.luma_metadata) == sess->ref_a[1].dma);
++		ave_sess_free_bufs(dev, sess);
++		memset(sess, 0, sizeof(*sess));
++		assert(alloc_count == free_count);
++		printf("ok: P210 %ux%u negotiation, allocation, Start, IDR and P-frame Process\n",
++		       cases[i].w, cases[i].h);
++		printf("  session DMA %zu bytes, aligned IOVA envelope %zu bytes\n",
++		       test_dma_pages, test_iova_envelope);
++	}
++	free(cmd);
++	free(start_cmd);
++}
++#endif
++
+ int main(int argc, char **argv)
+ {
+ 	struct ave_dev dev = {
+@@ -258,6 +539,21 @@ int main(int argc, char **argv)
+ 	struct ave_session session = {};
+ 	struct ave_ctx ctx = { .ave = &dev, .sess = &session };
+ 
++#ifdef TEST_AVE6070_PARAMS
++	if (argc > 1 && !strcmp(argv[1], "--ave6070-420-matrix")) {
++		ave6070_420_matrix(&ctx);
++		return 0;
++	}
++#endif
++
++#ifdef TEST_AVE422
++	if (argc > 1 && !strcmp(argv[1], "--ave422-enabled")) {
++		ave422_negotiate(&ctx);
++		ave422_enabled(&ctx);
++		return 0;
++	}
++#endif
++
+ #ifndef TEST_BASELINE
+ 	if (argc > 1 && !strcmp(argv[1], "--ave422-layout")) {
+ 		struct ave_6070_avc_recon_layout recon;

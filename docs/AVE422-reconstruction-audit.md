@@ -1,5 +1,7 @@
 # AVE422: reconstruction and command safety checkpoint
 
+See the [6070 sizing and PTL follow-up](AVE422-6070-sizing.md) for patch 0003.
+
 Baseline: Omarchy kernel `eca8056e8a78978193a197bb995d86b31b1ff362` plus
 `0001-ave-prepare-linear-422-input.patch` (PR #1, commit `900e34e`).
 Target firmware: M1 Max 6070.11.1, TEXT CRC `65d16c38`.

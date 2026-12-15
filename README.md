@@ -1,7 +1,9 @@
 # Omarchy Apple Media
 
-Experimental native Linux media acceleration for Apple Silicon,
+Experimental native Linux media acceleration for the Apple M1 family,
 developed and tested on a 2021 MacBook Pro with M1 Max.
+The goal is to expose the M1-family media hardware's capabilities under Linux,
+using hardware-verified macOS behavior as a reference.
 
 ## Verified results
 
@@ -27,14 +29,20 @@ developed and tested on a 2021 MacBook Pro with M1 Max.
 
 Experimental developer preview, not a production release.
 
-Hardware validation currently targets M1 Max.
-Other Apple Silicon models have not been verified.
+M1 Max (T6001) is the primary development and validated test platform.
+M1, M1 Pro and M1 Ultra are compatibility targets only; they require
+independent hardware validation. M2 and newer are outside this project's
+current development scope. Existing upstream support is not intentionally removed.
 
 Kernel buffer-safety review, clean package reproduction,
 broader codec compatibility and upstream integration remain open.
 
-H.264 and HEVC 4:2:2 hardware encoding is not yet implemented.
-Experimental multi-engine AVE work remains in development.
+Experimental HEVC Main 4:2:2 10 encoding is hardware-validated on M1 Max
+in [draft PR #1](https://github.com/brianmerchant/Omarchy-Apple-Media/pull/1),
+not yet merged into main. Both physical encoders passed synthetic 4K tests
+(824 full-pattern frames across the qualification suite; 62.16 FPS aggregate
+for two independent 4K streams). FFmpeg integration and real-footage
+qualification are pending. H.264 4:2:2 encoding capability is unconfirmed.
 
 ## Attribution
 
@@ -55,6 +63,7 @@ See [M1 Max benchmarks](benchmarks/M1-Max.md).
 
 - [Source provenance and limitations](docs/SOURCE-STATUS.md)
 - [Development roadmap](ROADMAP.md)
+- [M1 media capability audit](docs/M1-capability-audit.md)
 
 This is an experimental source preview, not an
 installation-ready production kernel release.

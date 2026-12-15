@@ -53,6 +53,8 @@ Experimental AVD buffer safety and complete HEVC RExt
 support remain under investigation. No measured energy
 savings are claimed.
 
-H.264 and HEVC 10-bit 4:2:2 hardware encoding is not yet
-implemented. The latest 4:2:2 userspace validation used
-local patched FFmpeg and VA-API builds.
+The above results describe the main-branch baseline. A later experimental
+HEVC Main 4:2:2 10 hardware-encoding qualification is documented in
+[draft PR #1](https://github.com/brianmerchant/Omarchy-Apple-Media/pull/1).
+H.264 4:2:2 encoding capability remains unconfirmed. The latest 4:2:2
+userspace decoding validation used local patched FFmpeg and VA-API builds.

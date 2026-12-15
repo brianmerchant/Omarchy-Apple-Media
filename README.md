@@ -42,14 +42,10 @@ This project builds on Linux, Aurora, Asahi Linux, FFmpeg,
 libva-v4l2_request, btop and their respective contributors.
 
 Component patches retain their applicable upstream licenses.
-Development includes AI-assisted implementation and testing.
+This project uses AI-assisted development.
 
 This is an independent project and is not an official
 Omarchy, Aurora or Asahi Linux release.
-
-## Contributors
-
-See [Contributors](CONTRIBUTORS.md).
 
 ## Validation
 

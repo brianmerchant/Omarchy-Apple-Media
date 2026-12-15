@@ -1,0 +1,956 @@
+diff --git a/Documentation/admin-guide/media/apple-ave.rst b/Documentation/admin-guide/media/apple-ave.rst
+index 52a44eaaa..0555dad87 100644
+--- a/Documentation/admin-guide/media/apple-ave.rst
++++ b/Documentation/admin-guide/media/apple-ave.rst
+@@ -49,6 +49,10 @@ T6000 (M1 Pro) and T8112 (M2) have probe-only support in this driver. Their
+ device tree nodes and both encoder DARTs remain disabled. The firmware
+ handoff must reserve their preloaded TEXT (0xd0000 bytes) and DATA
+ (0x128000 bytes), preserve the ADT remap addresses and export both CRCs.
++The M1 Max (T6001) encoder matches as T6000 but gets its own build of the
++firmware, with TEXT 0xec000 and DATA 0x134000 bytes and TEXT CRC
++``65d16c38``; the segment sizes select the build and only that CRC is
++admitted with them.
+ An enabled node with a valid handoff may bind, but encoding is refused with
+ an informational message until per-SoC command constants, MCC DSID and the
+ firmware CRCs have been qualified. The T8140 command constants are never a
+diff --git a/arch/arm64/boot/dts/apple/t6001-peripherals.dtsi b/arch/arm64/boot/dts/apple/t6001-peripherals.dtsi
+index d5f8b4f31..0f4ad1977 100644
+--- a/arch/arm64/boot/dts/apple/t6001-peripherals.dtsi
++++ b/arch/arm64/boot/dts/apple/t6001-peripherals.dtsi
+@@ -76,7 +76,11 @@ jpeg0: jpeg@409000000 {
+ 		reg = <0x4 0x09000000 0x0 0x4000>;
+ 		interrupt-parent = <&aic>;
+ 		interrupts = <AIC_IRQ 0 1076 IRQ_TYPE_LEVEL_HIGH>;
++#ifdef APPLE_USE_PMP
++		power-domains = <&pmp_report_jpg>;
++#else
+ 		power-domains = <&ps_jpg>;
++#endif
+ 		clocks = <&peripheral_clocks 354>, <&peripheral_clocks 355>;
+ 		iommus = <&jpeg0_dart 0>;
+ 		status = "okay";
+@@ -97,7 +101,11 @@ jpeg1: jpeg@409008000 {
+ 		reg = <0x4 0x09008000 0x0 0x4000>;
+ 		interrupt-parent = <&aic>;
+ 		interrupts = <AIC_IRQ 0 1081 IRQ_TYPE_LEVEL_HIGH>;
++#ifdef APPLE_USE_PMP
++		power-domains = <&pmp_report_jpg>;
++#else
+ 		power-domains = <&ps_jpg>;
++#endif
+ 		clocks = <&peripheral_clocks 354>, <&peripheral_clocks 355>;
+ 		iommus = <&jpeg1_dart 0>;
+ 		status = "okay";
+@@ -206,7 +214,7 @@ ave1_dma: dma-controller@507020000 {
+ 	};
+ 
+ 	ave1_dart1: iommu@507030000 {
+-		compatible = "apple,t6000-dart", "apple,t8110-dart";
++		compatible = "apple,t6000-dart";
+ 		reg = <0x5 0x07030000 0x0 0x4000>;
+ 		interrupt-parent = <&aic>;
+ 		interrupts = <AIC_IRQ 0 1038 IRQ_TYPE_LEVEL_HIGH>;
+@@ -216,7 +224,7 @@ ave1_dart1: iommu@507030000 {
+ 	};
+ 
+ 	ave1_dart0: iommu@507040000 {
+-		compatible = "apple,t6000-dart", "apple,t8110-dart";
++		compatible = "apple,t6000-dart";
+ 		reg = <0x5 0x07040000 0x0 0x4000>;
+ 		interrupt-parent = <&aic>;
+ 		interrupts = <AIC_IRQ 0 1038 IRQ_TYPE_LEVEL_HIGH>;
+@@ -230,7 +238,7 @@ ave1: video-codec@507100000 {
+ 		reg = <0x5 0x07100000 0x0 0x45c000>,
+ 		      <0x5 0x07050000 0x0 0x8000>,
+ 		      <0x5 0x07800000 0x0 0x800000>,
+-		      <0x2 0x8e680260 0x0 0x7dc4>,
++		      <0x2 0x8e688000 0x0 0x24>,
+ 		      <0x5 0x06000000 0x0 0x1000000>;
+ 		interrupt-parent = <&aic>;
+ 		interrupts = <AIC_IRQ 0 1041 IRQ_TYPE_LEVEL_HIGH>,
+diff --git a/arch/arm64/boot/dts/apple/t6001.dtsi b/arch/arm64/boot/dts/apple/t6001.dtsi
+index ff8a5a2f4..717a03d07 100644
+--- a/arch/arm64/boot/dts/apple/t6001.dtsi
++++ b/arch/arm64/boot/dts/apple/t6001.dtsi
+@@ -22,6 +22,17 @@
+ 
+ #define APPLE_T600X_NON_ULTRA
+ 
++#ifndef APPLE_T6000_SUBSET
++/*
++ * The PMP manages system power states on every M1 Max: m1n1 boots it, it
++ * takes over the fabric and DCS p-states, and the GPU's AGX vote, the CPU
++ * memory floor and the AVD, JPEG, scaler and video encoder report to it.
++ * The PMP firmware, its DVFS domain table and the report layout are the
++ * SoC's, the same on every T6001 board.
++ */
++#define APPLE_USE_PMP
++#endif
++
+ #include "t600x-common.dtsi"
+ 
+ / {
+@@ -150,13 +161,105 @@ &ane {
+ };
+ 
+ #ifndef APPLE_T6000_SUBSET
++/*
++ * T6001 South PMGR includes ps_prores at offset 0xc000 (ADT /arm-io/pmgr
++ * reg[3] size 0x74000, ps-reg[18] offset 0xc000); extend past the shared
++ * 0xc000 base size so ps_prores and apr1 probe cleanly.
++ */
++&pmgr_south {
++	reg = <0x2 0x8e680000 0 0xc004>;
++};
++
++/*
++ * DRAM interface class for M1 Max: 512-bit LPDDR5-6400, the 400 GB/s class.
++ * As on T6000, width and maximum rate are inferred from topology and the
++ * published bandwidth class, and lower-state rates remain unqualified; the
++ * PMP's DVFS domain table lists four DCS states. State IDs below describe
++ * firmware DCS states, not PMGR codes.
++ *
++ * The report only validates this description and publishes it read-only
++ * (its dram/ sysfs group); nothing else reads it.
++ */
++/ {
++	dram_opp: opp-table-dram {
++		compatible = "operating-points-v2-apple-dram";
++		opp-shared;
++
++		opp-0 {
++			opp-level = <0>;
++		};
++
++		opp-1 {
++			opp-level = <1>;
++		};
++
++		opp-2 {
++			opp-level = <2>;
++		};
++
++		opp-3 {
++			opp-level = <3>;
++			opp-hz = /bits/ 64 <3200000000>;
++			apple,data-rate = /bits/ 64 <6400000000>;
++		};
++	};
++};
++
++&pmp_report {
++	operating-points-v2 = <&dram_opp>;
++	apple,dram-type = "lpddr5";
++	apple,data-bus-width = <512>;
++	apple,dcs-state-count = <4>;
++	apple,peak-bandwidth-bytes-per-second = /bits/ 64 <409600000000>;
++	apple,bandwidth-class-bytes-per-second = /bits/ 64 <400000000000>;
++};
++
++#ifdef APPLE_USE_PMP
++/*
++ * With the PMP managing DCS and fabric, CPU-only load stays at the idle
++ * memory state; the CPU clients' floor raises it while the CPUs are busy:
++ * request class 0x21 (DRAM) at 3 and class 0x25 (fabric) at 2, the top of
++ * the four DCS and three fabric states in this SoC's PMP DVFS domain table,
++ * as on T6000.
++ *
++ * The video encoder, AVD, the JPEG codecs and the scaler also report to the
++ * PMP while they are powered. The bootloader fills each entry's performance
++ * levels from this machine's ADT (apple,adt-dvfs); an entry it leaves
++ * unfilled sends the power request only.
++ */
++&pmp_report {
++	apple,pmp-tables = <&pmp>;
++	apple,cpu-memory-floor = <0x21 3 0x25 2>;
++};
++
++&pmp_report_venc_sys {
++	apple,adt-dvfs;
++	status = "okay";
++};
++
++&pmp_report_avd_sys {
++	apple,adt-dvfs;
++};
++
++&pmp_report_jpg {
++	apple,adt-dvfs;
++};
++
++&pmp_report_msr0 {
++	apple,adt-dvfs;
++	status = "okay";
++};
++
++#endif
++
+ #include "t6001-peripherals.dtsi"
+ #include "t6001-aux-spmi.dtsi"
+ #include "t6001-display-extra.dtsi"
+ 
+ /*
+- * The die 0 video encoder is the M1 Pro's: the bootloader hands it the
+- * firmware iBoot preloads, and without that handoff the driver refuses
++ * Both video encoders run the firmware iBoot preloads, each its own copy.
++ * The bootloader hands each one its copy, matched by address, and leaves
++ * an encoder off when it cannot; without that handoff the driver refuses
+  * the reservation and the encoder stays off.
+  */
+ &ave_dart0 {
+@@ -169,5 +272,50 @@ &ave_dart1 {
+ 
+ &ave {
+ 	status = "okay";
++#ifdef APPLE_USE_PMP
++	power-domains = <&ps_venc_dma>, <&ps_venc_pipe4>,
++			<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>,
++			<&pmp_report_venc_sys>;
++	power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
++#endif
++};
++
++#ifdef APPLE_USE_PMP
++&scaler0 {
++	power-domains = <&pmp_report_msr0>, <&ps_msr0_ase_core>;
++};
++#endif
++
++&ave1_dart0 {
++	status = "okay";
++};
++
++&ave1_dart1 {
++	status = "okay";
++};
++
++&ave1 {
++	status = "okay";
++};
++
++/*
++ * Both ProRes codecs are the same APR a0 block as the M1 Pro's APR0
++ * (compatible apple,t6000-prores, same DART and SCODEC/PRORES power
++ * domains), so they are enabled wherever the SoC has them.
++ */
++&apr0_dart {
++	status = "okay";
++};
++
++&apr0 {
++	status = "okay";
++};
++
++&apr1_dart {
++	status = "okay";
++};
++
++&apr1 {
++	status = "okay";
+ };
+ #endif
+diff --git a/arch/arm64/boot/dts/apple/t600x-die0.dtsi b/arch/arm64/boot/dts/apple/t600x-die0.dtsi
+index 5e1df81ed..2f7678867 100644
+--- a/arch/arm64/boot/dts/apple/t600x-die0.dtsi
++++ b/arch/arm64/boot/dts/apple/t600x-die0.dtsi
+@@ -244,61 +244,63 @@ pmp_report_scodec: report@14 {
+ 			status = "disabled";
+ 		};
+ 
+-		pmp_report_afnc4_ioa: report@1d {
++		pmp_report_afnc4_ioa: report@1a {
+ 			compatible = "apple,t6000-pmp-v2-report-entry";
+-			reg = <0x1d>;
++			reg = <0x1a>;
+ 			label = "pmp-afnc4-ioa";
+ 			#power-domain-cells = <0>;
+ 			apple,always-on;
++			apple,no-ack;
+ 		};
+ 
+-		pmp_report_afnc5_ioa: report@1e {
++		pmp_report_afnc5_ioa: report@1b {
+ 			compatible = "apple,t6000-pmp-v2-report-entry";
+-			reg = <0x1e>;
++			reg = <0x1b>;
+ 			label = "pmp-afnc5-ioa";
+ 			#power-domain-cells = <0>;
+ 			apple,always-on;
++			apple,no-ack;
+ 		};
+ 
+-		pmp_report_dispext2: report@20 {
++		pmp_report_dispext2: report@1d {
+ 			compatible = "apple,t6000-pmp-v2-report-entry";
+-			reg = <0x20>;
++			reg = <0x1d>;
+ 			label = "pmp-dispext2";
+ 			#power-domain-cells = <0>;
+ 			power-domains = <&ps_dispext2_cpu0>;
+ 			status = "disabled";
+ 		};
+ 
+-		pmp_report_dispext3: report@21 {
++		pmp_report_dispext3: report@1e {
+ 			compatible = "apple,t6000-pmp-v2-report-entry";
+-			reg = <0x21>;
++			reg = <0x1e>;
+ 			label = "pmp-dispext3";
+ 			#power-domain-cells = <0>;
+ 			power-domains = <&ps_dispext3_cpu0>;
+ 			status = "disabled";
+ 		};
+ 
+-		pmp_report_venc1: report@22 {
++		pmp_report_venc1: report@1f {
+ 			compatible = "apple,t6000-pmp-v2-report-entry";
+-			reg = <0x22>;
++			reg = <0x1f>;
+ 			label = "pmp-venc1";
+ 			#power-domain-cells = <0>;
+ 			power-domains = <&ps_venc1_sys>;
+ 			status = "disabled";
+ 		};
+ 
+-		pmp_report_msr1: report@23 {
++		pmp_report_msr1: report@20 {
+ 			compatible = "apple,t6000-pmp-v2-report-entry";
+-			reg = <0x23>;
++			reg = <0x20>;
+ 			label = "pmp-msr1";
+ 			#power-domain-cells = <0>;
+ 			power-domains = <&ps_msr1>;
+ 			status = "disabled";
+ 		};
+ 
+-		pmp_report_prores: report@24 {
++		pmp_report_prores: report@21 {
+ 			compatible = "apple,t6000-pmp-v2-report-entry";
+-			reg = <0x24>;
++			reg = <0x21>;
+ 			label = "pmp-prores";
+ 			#power-domain-cells = <0>;
+ 			power-domains = <&ps_prores>;
+diff --git a/drivers/media/platform/apple/ave/abi.rst b/drivers/media/platform/apple/ave/abi.rst
+index 10cae4525..5e0a73b7e 100644
+--- a/drivers/media/platform/apple/ave/abi.rst
++++ b/drivers/media/platform/apple/ave/abi.rst
+@@ -15,8 +15,9 @@ at 1920x1080 with B-frames enabled/disabled, and 3840x2160 with B-frames enabled
+ They compare both deterministic synthetic DART addresses and masked images.
+ The constant image tables in ave-image.c are unchanged by this refactor.
+ 
+-6070.11.1 is selected only for T6000 TEXT CRC 460c7a7c or T8112 TEXT CRC 25bfd039,
+-with the corresponding SoC identity. Boot, seven-channel discovery, Config,
++6070.11.1 is selected only for T6000 TEXT CRC 460c7a7c, the T6001 (M1 Max) build's
++65d16c38 under the same T6000 match, or T8112 TEXT CRC 25bfd039, with the
++corresponding SoC identity. Boot, seven-channel discovery, Config,
+ Open, Close and scratch-confirmed Halt are implemented from the clean derived
+ SPEC-6070-lifecycle.md ledger. Start and ordinary Process writers implement the
+ clean revision-2/P1 field ledgers: fixed-capacity address banks, split output
+diff --git a/drivers/media/platform/apple/ave/ave-abi-test.c b/drivers/media/platform/apple/ave/ave-abi-test.c
+index 1698e8a97..847f03116 100644
+--- a/drivers/media/platform/apple/ave/ave-abi-test.c
++++ b/drivers/media/platform/apple/ave/ave-abi-test.c
+@@ -1461,7 +1461,7 @@ static void ave_6070_variants(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, ave_t6000.device_type, 11U);
+ 	KUNIT_EXPECT_EQ(test, ave_t6000.boot_arg_value, 0x400U);
+ 	KUNIT_EXPECT_EQ(test, ave_t6000.timebase_multiplier, 1000000U);
+-	KUNIT_EXPECT_EQ(test, ave_t6000.text_crc, 0x460c7a7cU);
++	KUNIT_EXPECT_EQ(test, ave_t6000.builds[0].text_crc, 0x460c7a7cU);
+ 	KUNIT_EXPECT_EQ(test, ave_t6000.mbox_idle, 0x38U);
+ 	KUNIT_EXPECT_EQ(test, ave_t8112.boot_device_id, 18U);
+ 	KUNIT_EXPECT_EQ(test, ave_t8112.device_type, 15U);
+@@ -1633,6 +1633,69 @@ static void ave_t8112_26b123_build(struct kunit *test)
+ 			    &ave_layout_6070_11_1);
+ }
+ 
++/*
++ * The M1 Max's encoder matches as the M1 Pro's and runs a larger build of
++ * the same firmware: its segment sizes pick that build, and only that
++ * build's CRC is admitted with them.
++ */
++static void ave_t6001_build(struct kunit *test)
++{
++	const u32 off = ave_t6000.text_link_cell, size = off + 0x100;
++	const struct ave_fw_build *pro, *max;
++	u8 *text = kunit_kzalloc(test, size, GFP_KERNEL);
++	u32 image, crc;
++
++	KUNIT_ASSERT_NOT_NULL(test, text);
++	KUNIT_ASSERT_EQ(test, ave_t6000.build_count, 2U);
++	pro = &ave_t6000.builds[0];
++	max = &ave_t6000.builds[1];
++	KUNIT_EXPECT_EQ(test, pro->text_size, 0xd0000U);
++	KUNIT_EXPECT_EQ(test, pro->data_size, 0x128000U);
++	KUNIT_EXPECT_EQ(test, max->text_size, 0xec000U);
++	KUNIT_EXPECT_EQ(test, max->data_size, 0x134000U);
++	KUNIT_EXPECT_EQ(test, max->text_crc, 0x65d16c38U);
++	/* No per-boot word: the CRCs match as they are. */
++	KUNIT_EXPECT_EQ(test, pro->text_boot_word, 0U);
++	KUNIT_EXPECT_EQ(test, max->text_boot_word, 0U);
++	/* Both 22G74 builds use one start. */
++	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6000, 0xd0000, 0x128000),
++			    &ave_t6000);
++	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6000, 0xec000, 0x134000),
++			    &ave_t6000);
++
++	/*
++	 * Each build's sizes, never mixed or other ones. The two builds' sizes
++	 * differ, so the probe wants each one's own CRC with them.
++	 */
++	KUNIT_EXPECT_TRUE(test, ave_fw_sizes_match(&ave_t6000, 0xd0000, 0x128000));
++	KUNIT_EXPECT_TRUE(test, ave_fw_sizes_match(&ave_t6000, 0xec000, 0x134000));
++	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(&ave_t6000, 0xec000, 0x128000));
++	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(&ave_t6000, 0xd0000, 0x134000));
++	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(&ave_t6000, 0xf0000, 0x134000));
++	KUNIT_EXPECT_EQ(test, pro->text_crc, 0x460c7a7cU);
++
++	/*
++	 * DATA follows the M1 Max's TEXT, and the loader puts its
++	 * address in the link cell; the identity hashes the cell as zero.
++	 */
++	for (u32 i = 0; i < size; i++)
++		text[i] = i * 5 + 1;
++	memset(text + off, 0, 8);
++	image = crc32_le(~0U, text, size) ^ ~0U;
++	put_unaligned_le64(max->text_size, text + off);
++	KUNIT_EXPECT_EQ(test, ave_fw_text_id_crc(text, size, off, max->text_size,
++						 &crc), 0);
++	KUNIT_EXPECT_EQ(test, crc, image);
++	/* The M1 Pro's DATA address there is a different TEXT. */
++	put_unaligned_le64(pro->text_size, text + off);
++	KUNIT_EXPECT_EQ(test, ave_fw_text_id_crc(text, size, off, max->text_size,
++						 &crc), -ENODEV);
++
++	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6001_6070),
++			    &ave_layout_6070_11_1);
++	KUNIT_EXPECT_NULL(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6001_6070 ^ 1));
++}
++
+ /*
+  * HEVC B flag with a PPS whose num_extra_slice_header_bits is 2. The PPS
+  * comes with the IDR access unit; the B slice after it has two extra bits
+@@ -1704,6 +1767,68 @@ static void ave_t6041_text_boot_word(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, ave_fw_text_boot_crc(text, size, size - 2, &a), -EINVAL);
+ }
+ 
++static void ave_6070_hevc_main10(struct kunit *test)
++{
++	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
++	struct ave_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
++	struct ave_session *sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
++	struct ave_6070_avc_recon_layout recon;
++	const struct ave_start_layout *sl = &ave_layout_6070_11_1.start[1];
++	const struct ave_proc_layout *pl = &ave_layout_6070_11_1.process[1];
++	size_t slen = ave_layout_6070_11_1.bytes[1][AVE_IMAGE_START];
++	size_t plen = ave_layout_6070_11_1.bytes[1][AVE_IMAGE_PROCESS];
++	u8 *start = kunit_kzalloc(test, slen, GFP_KERNEL);
++	u8 *proc = kunit_kzalloc(test, plen, GFP_KERNEL);
++
++	KUNIT_ASSERT_NOT_NULL(test, ave);
++	KUNIT_ASSERT_NOT_NULL(test, ctx);
++	KUNIT_ASSERT_NOT_NULL(test, sess);
++	KUNIT_ASSERT_NOT_NULL(test, start);
++	KUNIT_ASSERT_NOT_NULL(test, proc);
++
++	ave_test_6070_session(test, ave, ctx, sess, AVE_CODEC_HEVC, 1920, 1080);
++	sess->p.profile = 2;
++	sess->p.bit_depth = 10;
++	sess->p.sample_bytes = 2;
++	sess->p.stride = ALIGN(1920 * 2, 64);
++	sess->p.min_qp = -AVE_QP_BD_OFFSET_10;
++	sess->p.rc_mode = 3;
++	sess->p.initial_qp = 26;
++
++	KUNIT_ASSERT_EQ(test, ave_build_start(ctx, start, slen), 0);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->hevc_profile_a), 2U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->hevc_profile_b), 2U);
++	KUNIT_EXPECT_EQ(test, start[sl->hevc_compat_a + 1], 0U);
++	KUNIT_EXPECT_EQ(test, start[sl->hevc_compat_a + 2], 1U);
++	KUNIT_EXPECT_EQ(test, start[sl->hevc_compat_b + 1], 0U);
++	KUNIT_EXPECT_EQ(test, start[sl->hevc_compat_b + 2], 1U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->hevc_depth_luma), 2U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->hevc_depth_chroma), 2U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->hevc_input_depth), 10U);
++	KUNIT_EXPECT_EQ(test, start[sl->pixel_packing], 1U);
++	KUNIT_EXPECT_EQ(test, (s32)get_unaligned_le32(start + sl->min_qp), -12);
++
++	recon = ave_6070_recon_layout(1920, 1080, 10);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(start + sl->recon.address),
++			sess->ref_a[0].dma + recon.luma_data_offset);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(start + sl->recon.address + 8),
++			sess->ref_a[0].dma + recon.luma_metadata_offset);
++
++	KUNIT_ASSERT_EQ(test, ave_build_process(ctx, proc, plen, 0,
++						0x10000000ULL, 0, false, false), 0);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(proc + pl->current_recon.luma_data),
++			sess->ref_a[0].dma + recon.luma_data_offset);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(proc + pl->current_recon.chroma_data),
++			sess->ref_a[0].dma + recon.chroma_data_offset);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(proc + pl->current_recon.luma_metadata),
++			sess->ref_a[0].dma + recon.luma_metadata_offset);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(proc + pl->current_recon.chroma_metadata),
++			sess->ref_a[0].dma + recon.chroma_metadata_offset);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(proc + pl->y + 8), sess->p.stride);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(proc + pl->uv),
++			0x10000000ULL + (u64)sess->p.stride * 1080);
++}
++
+ /*
+  * The M3 generation binds probe-only: no build is pinned, the coprocessor
+  * is never started, and nothing is encoded, whatever layout a TEXT CRC
+@@ -1732,6 +1857,7 @@ static struct kunit_case ave_abi_cases[] = {
+ 	KUNIT_CASE(ave_t6041_text_boot_word),
+ 	KUNIT_CASE(ave_9003_byte_equality), KUNIT_CASE(ave_9003_hevc_main10),
+ 	KUNIT_CASE(ave_26a428_hevc_main10),
++	KUNIT_CASE(ave_6070_hevc_main10),
+ 	KUNIT_CASE(ave_9003_speed),	    KUNIT_CASE(ave_cq_table),
+ 	KUNIT_CASE(ave_6070_images),
+ 	KUNIT_CASE(ave_6070_replies),	    KUNIT_CASE(ave_6070_frame_result),
+@@ -1748,6 +1874,7 @@ static struct kunit_case ave_abi_cases[] = {
+ 	KUNIT_CASE(ave_26b123_layout),
+ 	KUNIT_CASE(ave_t8112_26b123_build),
+ 	KUNIT_CASE(ave_hevc_bframe_extra_bits),
++	KUNIT_CASE(ave_t6001_build),
+ 	{}
+ };
+ 
+diff --git a/drivers/media/platform/apple/ave/ave-drv.c b/drivers/media/platform/apple/ave/ave-drv.c
+index bd3568d34..87f68017e 100644
+--- a/drivers/media/platform/apple/ave/ave-drv.c
++++ b/drivers/media/platform/apple/ave/ave-drv.c
+@@ -51,14 +51,28 @@ static const struct ave_coproc_regs ave_coproc_6070 = {
+ 	.keep_mappings = 0x400808,
+ };
+ 
++/*
++ * The M1 Pro (T6000) and the M1 Max (T6001) die 0 encoders, both
++ * apple,t6000-ave, start the same way and speak the 6070.11.1 command
++ * layout, but the macOS 13.5 (22G74) stub preloads each chip's own build of
++ * that firmware: the M1 Max's has TEXT 0xec000 and DATA 0x134000. The
++ * segment sizes select the build. Both builds have the TEXT->DATA link cell
++ * at 0x423c, and each one's TEXT CRC, with that cell hashed as zero, must
++ * match.
++ */
++static const struct ave_fw_build ave_t6000_builds[] = {
++	{ "22G74", 0xd0000, 0x128000, 0x460c7a7c },
++	/* The M1 Max's build */
++	{ "22G74", 0xec000, 0x134000, AVE_FW_TEXT_CRC_T6001_6070 },
++};
++
+ const struct ave_variant ave_t6000 = {
+ 	.regs = &ave_coproc_6070,
+-	.fw_text_size = 0xd0000,
+-	.fw_data_size = 0x128000,
++	.builds = ave_t6000_builds,
++	.build_count = ARRAY_SIZE(ave_t6000_builds),
+ 	.boot_device_id = 14,
+ 	.device_type = 11,
+ 	.lfs_ref_scale = 1,
+-	.text_crc = 0x460c7a7c,
+ 	.boot_arg_value = 0x400,
+ 	.timebase_multiplier = 1000000,
+ 	.text_link_cell = 0x423c,
+diff --git a/drivers/media/platform/apple/ave/ave-fw.c b/drivers/media/platform/apple/ave/ave-fw.c
+index 952267204..0ff25f8f3 100644
+--- a/drivers/media/platform/apple/ave/ave-fw.c
++++ b/drivers/media/platform/apple/ave/ave-fw.c
+@@ -48,15 +48,23 @@ static const u32 ave_known_text_crc[] = {
+ 	AVE_FW_TEXT_CRC_T8132_26B123, /* encoder firmware macOS 27.2 26B123 / T8132 */
+ 	AVE_FW_TEXT_CRC_T8142_26B123, /* encoder firmware 9013.55.1, macOS 27.2 26B123 / T8142 */
+ 	0x460c7a7c, /* encoder firmware 6070.11.1 / T6000 */
++	AVE_FW_TEXT_CRC_T6001_6070, /* encoder firmware 6070.11.1 / T6001 */
+ 	0x25bfd039, /* encoder firmware 6070.11.1 / T8112 */
+ };
+ 
+-static int ave_fw_chosen_crc(struct ave_dev *ave, const char *name, u32 *crc)
++static int ave_fw_dt_crc(struct ave_dev *ave, const char *name, u32 *crc)
+ {
+-	struct device_node *chosen = of_find_node_by_path("/chosen");
++	struct device_node *chosen;
+ 	const char *str;
+ 	int ret;
+ 
++	ret = of_property_read_string(ave->dev->of_node, name, &str);
++	if (!ret)
++		return kstrtou32(str, 16, crc);
++	if (ret != -EINVAL)
++		return ret;
++
++	chosen = of_find_node_by_path("/chosen");
+ 	if (!chosen)
+ 		return -ENOENT;
+ 	ret = of_property_read_string(chosen, name, &str);
+@@ -87,13 +95,29 @@ static int ave_fw_segment(struct ave_dev *ave, unsigned int index,
+ 	if (ret)
+ 		goto out;
+ 
+-	/* iommu-addresses = <&ave iova-hi iova-lo size-hi size-lo> */
++	/* iommu-addresses = <&ave iova-hi iova-lo size-hi size-lo>, ... */
+ 	prop = of_get_property(np, "iommu-addresses", &len);
+-	if (!prop || len != 5 * sizeof(u32) ||
+-	    be32_to_cpup(prop) != ave->dev->of_node->phandle) {
++	if (!prop || len < 5 * sizeof(u32) || len % (5 * sizeof(u32))) {
+ 		ret = -EINVAL;
+ 		goto out;
+ 	}
++	{
++		const __be32 *match = NULL;
++		int entries = len / (5 * sizeof(u32));
++
++		for (int i = 0; i < entries; i++) {
++			if (be32_to_cpup(prop + i * 5) ==
++			    ave->dev->of_node->phandle) {
++				match = prop + i * 5;
++				break;
++			}
++		}
++		if (!match) {
++			ret = -EINVAL;
++			goto out;
++		}
++		prop = match;
++	}
+ 	seg->phys = res.start;
+ 	seg->size = resource_size(&res);
+ 	seg->iova = of_read_number(prop + 1, 2);
+@@ -331,7 +355,7 @@ int ave_fw_probe(struct ave_dev *ave)
+ 	ret = ave_fw_crc(&ave->text, &text_crc, NULL);
+ 	if (ret)
+ 		return ret;
+-	ret = ave_fw_chosen_crc(ave, "aurora,ave-text-crc32", &want);
++	ret = ave_fw_dt_crc(ave, "aurora,ave-text-crc32", &want);
+ 	if (ret || text_crc != want)
+ 		return dev_err_probe(dev, -ENODEV,
+ 				     "firmware text differs from loader CRC\n");
+@@ -371,7 +395,7 @@ int ave_fw_probe(struct ave_dev *ave)
+ 	 * The loader records the DATA checksum before anything runs. If it
+ 	 * differs, the firmware already ran and there is no clean copy left.
+ 	 */
+-	ret = ave_fw_chosen_crc(ave, "aurora,ave-data-crc32", &want);
++	ret = ave_fw_dt_crc(ave, "aurora,ave-data-crc32", &want);
+ 	if (ret || data_crc != want) {
+ 		ret = dev_err_probe(dev, -ENODEV,
+ 				    "firmware data is not in its boot state\n");
+diff --git a/drivers/media/platform/apple/ave/ave-layout.c b/drivers/media/platform/apple/ave/ave-layout.c
+index b05103511..151b9b5db 100644
+--- a/drivers/media/platform/apple/ave/ave-layout.c
++++ b/drivers/media/platform/apple/ave/ave-layout.c
+@@ -674,7 +674,7 @@ const struct ave_fw_layout ave_layout_6070_11_1 = {
+ 			.h264_pps_fw_header = 0x10cd8,
+ 			.h264_max_mvs_per_2mb = 0x70,
+ 			.h264_adapt_b = 0x7d,
+-			.h264_pixel_packing = 0xfce8,
++			.pixel_packing = 0xfce8,
+ 			.h264_transform_mode = 0xfcec,
+ 			.h264_skip_mode = 0xfcf0,
+ 			.h264_input_bit_depth = 0xfd20,
+@@ -753,6 +753,7 @@ const struct ave_fw_layout ave_layout_6070_11_1 = {
+ 			.coded_w = 0x60,
+ 			.coded_h = 0x64,
+ 			.ref_compression = 0xfd7d,
++			.pixel_packing = 0xfce8,
+ 			.hevc_refs = 0xfd2c,
+ 			.hevc_profile_a = 0x105d0,
+ 			.hevc_compat_a = 0x105d4,
+@@ -990,7 +991,8 @@ const struct ave_fw_layout *ave_layout_for_crc(u32 crc)
+ 	if (crc == AVE_FW_TEXT_CRC_9003_78_0 || crc == AVE_FW_TEXT_CRC_T6040_25G83 ||
+ 	    crc == AVE_FW_TEXT_CRC_T6041_25G83)
+ 		return &ave_layout_9003_78_0;
+-	if (crc == 0x460c7a7c || crc == 0x25bfd039)
++	if (crc == 0x460c7a7c || crc == AVE_FW_TEXT_CRC_T6001_6070 ||
++	    crc == 0x25bfd039)
+ 		return &ave_layout_6070_11_1;
+ 	/*
+ 	 * The macOS 27.0 build for the M5 Pro and Max, and the M5's build of the
+diff --git a/drivers/media/platform/apple/ave/ave-layout.h b/drivers/media/platform/apple/ave/ave-layout.h
+index d499102fb..7592ad056 100644
+--- a/drivers/media/platform/apple/ave/ave-layout.h
++++ b/drivers/media/platform/apple/ave/ave-layout.h
+@@ -170,6 +170,7 @@ struct ave_start_layout {
+ 	u32 codec_2588;
+ 	u32 bit_depth;
+ 	u32 ref_compression;
++	u32 pixel_packing; /* u8: 6070 unpacked 16-bit/sample 10-bit input (P010) */
+ 	u32 coded_h2;
+ 	u32 h264_profile;
+ 	u32 h264_level;
+@@ -207,7 +208,6 @@ struct ave_start_layout {
+ 	/* 6070 AVC first-picture setup. */
+ 	u32 h264_max_mvs_per_2mb;
+ 	u32 h264_adapt_b;
+-	u32 h264_pixel_packing;
+ 	u32 h264_transform_mode;
+ 	u32 h264_skip_mode;
+ 	u32 h264_input_bit_depth;
+diff --git a/drivers/media/platform/apple/ave/ave-sess.c b/drivers/media/platform/apple/ave/ave-sess.c
+index 85e3fae75..16729384f 100644
+--- a/drivers/media/platform/apple/ave/ave-sess.c
++++ b/drivers/media/platform/apple/ave/ave-sess.c
+@@ -37,8 +37,6 @@
+ #define AVE_H264_HIGH 6
+ #define AVE_HEVC_MAIN 1
+ #define AVE_HEVC_MAIN_10 2
+-/* QpBdOffset: 10-bit HEVC lets the QP go 12 below the 8-bit range. */
+-#define AVE_QP_BD_OFFSET_10 12
+ 
+ #define AVE_META_PARAMS 0xb2a4
+ #define AVE_META_SCAN_FROM 0x200
+@@ -123,7 +121,6 @@ u32 ave_cq_initial_qp(u32 quality)
+ {
+ 	return ave_cq_qp[min(quality, 100U)];
+ }
+-
+ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
+ {
+ 	bool baseline = false;
+@@ -183,12 +180,10 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
+ 				     p->sample_bytes == 2 ? "10-bit P010" : "8-bit NV12");
+ 		return -EINVAL;
+ 	}
+-	if (ctx->ave->layout->kind == AVE_LAYOUT_6070 && p->sample_bytes != 1)
+-		return -EOPNOTSUPP;
+ 	/*
+-	 * The 6070 path supports 8-bit H.264 and HEVC Main, including one B per
+-	 * P, with frame widths in whole macroblocks. Wider-than-coded widths are
+-	 * not yet supported.
++	 * The 6070 path supports 8-bit H.264 and HEVC Main/Main 10, including
++	 * one B per P, with frame widths in whole macroblocks. Wider-than-coded
++	 * widths are not yet supported.
+ 	 */
+ 	if (ctx->ave->layout->kind == AVE_LAYOUT_6070 && p->width % 16)
+ 		return -EOPNOTSUPP;
+@@ -428,9 +423,7 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
+ 		for (unsigned int i = 0; i < entropy_tiles; i++) {
+ 			ave_req(r, &n, &sess->tile[set][i], tile, 0, nomap);
+ 			ave_req(r, &n, &sess->tile_aux[set][i],
+-				fw6070 ? ave_6070_entropy_aux_size(w, h, hevc) :
+-					 ALIGN(h, 128), 0,
+-				nomap);
++				fw6070 ? tile : ALIGN(h, 128), 0, nomap);
+ 		}
+ 	if (hevc)
+ 		for (unsigned int i = 0; i < 2; i++)
+diff --git a/drivers/media/platform/apple/ave/ave-v4l2.c b/drivers/media/platform/apple/ave/ave-v4l2.c
+index 5d73737fe..2ac26b939 100644
+--- a/drivers/media/platform/apple/ave/ave-v4l2.c
++++ b/drivers/media/platform/apple/ave/ave-v4l2.c
+@@ -38,12 +38,16 @@
+ #define AVE_DEFAULT_W		1920
+ #define AVE_DEFAULT_H		1080
+ /*
+- * Buffer counts are limited so the queues of a few concurrent sessions fit
+- * the encoder's 4 GiB DART window next to their session buffers: each queue
+- * may use this much, counting every buffer at the power-of-two size the DMA
+- * layer maps it with. That is 16 OUTPUT frames at 3840x2160.
++ * Buffer counts are limited so the queues of concurrent sessions
++ * (AVE_MAX_SESSIONS = 2) fit the encoder's 4 GiB DART window next to their
++ * session buffers: each queue may use this much, counting every buffer at the
++ * power-of-two size the DMA layer maps it with. 512 MiB gives up to
++ * AVE_MAX_QUEUE_BUFS (16) OUTPUT frames for both 8-bit NV12 (16 MiB slots,
++ * 256 MiB total) and 10-bit P010 (32 MiB slots, 512 MiB total) at 3840x2160
++ * and 4096x2304, keeping headroom above AVE_MAX_SLOTS + 1 (8) for
++ * VIDIOC_CREATE_BUFS.
+  */
+-#define AVE_OUTPUT_BUDGET	(256 * SZ_1M)
++#define AVE_OUTPUT_BUDGET	(512 * SZ_1M)
+ #define AVE_CAPTURE_BUDGET	(128 * SZ_1M)
+ #define AVE_MAX_QUEUE_BUFS	16
+ #define AVE_RESTART_TRIES	10
+@@ -78,14 +82,14 @@ static bool ave_fmt_listed(const u32 *list, unsigned int n, u32 fourcc)
+ }
+ 
+ /*
+- * HEVC Main 10 (P010 input): the 9003 and the counted (26A428) layouts,
+- * whose Starts map every field that changes with bit depth. The 6070
+- * layout has none.
++ * HEVC Main 10 (P010 input): supported on 9003, counted (26A428/26B123),
++ * and 6070 layouts, whose Starts map every field that changes with bit depth.
+  */
+ static bool ave_main10_supported(const struct ave_dev *ave)
+ {
+ 	return ave->layout && (ave->layout->counted ||
+-			       ave->layout->kind == AVE_LAYOUT_9003);
++			       ave->layout->kind == AVE_LAYOUT_9003 ||
++			       ave->layout->kind == AVE_LAYOUT_6070);
+ }
+ 
+ /*
+diff --git a/drivers/media/platform/apple/ave/ave-writer.c b/drivers/media/platform/apple/ave/ave-writer.c
+index fe621ab83..6d8b3bb09 100644
+--- a/drivers/media/platform/apple/ave/ave-writer.c
++++ b/drivers/media/platform/apple/ave/ave-writer.c
+@@ -811,7 +811,7 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
+ 	ave_start_put64(cmd, l->f64_2c0, AVE_F64_NEG | ave_f64(1, 1));
+ 	ave_start_put64(cmd, l->f64_2c8, AVE_F64_NEG | ave_f64(1, 1));
+ 	if (cq && fw->kind == AVE_LAYOUT_6070) {
+-		min_qp = 0;
++		min_qp = depth == 10 ? -AVE_QP_BD_OFFSET_10 : 0;
+ 		max_qp = 51;
+ 	}
+ 	ave_start_put32(cmd, l->min_qp, min_qp);
+@@ -845,6 +845,8 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
+ 	ave_start_put32(cmd, l->codec_flags, hevc ? 0x2000002 : 2);
+ 	ave_start_put32(cmd, l->bit_depth, depth);
+ 	ave_start_put8(cmd, l->ref_compression, 1);
++	/* Select unpacked 16-bit-per-sample 10-bit input (P010) on 6070. */
++	ave_start_put8(cmd, l->pixel_packing, 1);
+ 	/* A reordered 6070 picture has two active references and needs both MEs. */
+ 	ave_start_put16(cmd, l->multi_me,
+ 			p->bframes && fw->kind == AVE_LAYOUT_6070 ? 1 : 0);
+@@ -862,7 +864,6 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
+ 		/* Explicit P/B types make the adaptive type selector unnecessary. */
+ 		ave_start_put8(cmd, l->h264_adapt_b,
+ 			       fw->kind == AVE_LAYOUT_6070 ? 0 : p->bframes);
+-		ave_start_put8(cmd, l->h264_pixel_packing, 1);
+ 		ave_start_put32(cmd, l->h264_transform_mode, p->high ? 2 : 0);
+ 		if (l->h264_skip_mode)
+ 			ave_put16(cmd, l->h264_skip_mode, AVE_AVC_RECON_SKIP_MODE);
+@@ -973,9 +974,9 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
+ 	ave_start_put32(cmd, l->hevc_profile_a, p->profile);
+ 	ave_start_put32(cmd, l->hevc_profile_b, p->profile);
+ 	if (fw->kind == AVE_LAYOUT_6070) {
+-		cmd[l->hevc_compat_a + 1] = 1;
++		cmd[l->hevc_compat_a + 1] = depth == 8;
+ 		cmd[l->hevc_compat_a + 2] = 1;
+-		cmd[l->hevc_compat_b + 1] = 1;
++		cmd[l->hevc_compat_b + 1] = depth == 8;
+ 		cmd[l->hevc_compat_b + 2] = 1;
+ 		cmd[l->hevc_8bit_a] = 1;
+ 		cmd[l->hevc_8bit_a + 2] = 1;
+@@ -1180,9 +1181,9 @@ int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
+ 			}
+ 		}
+ 		ave_put32(cmd, l->pic_size, 0xf68);
+-		if (p->bit_depth == 8) {
++		if (!p->bit_depth || p->bit_depth == 8 || p->bit_depth == 10) {
+ 			recon = ave_6070_recon_layout(p->width, p->height,
+-						      p->bit_depth);
++						      p->bit_depth ?: 8);
+ 			ave_write_recon_selection(cmd, &l->current_recon,
+ 						  &sess->ref_a[pic.current_ref], &recon);
+ 			ave_put64(cmd, l->current_colocated,
+diff --git a/drivers/media/platform/apple/ave/ave.h b/drivers/media/platform/apple/ave/ave.h
+index 331c86638..3c825fa5e 100644
+--- a/drivers/media/platform/apple/ave/ave.h
++++ b/drivers/media/platform/apple/ave/ave.h
+@@ -195,6 +195,13 @@ enum ave_opcode {
+  */
+ #define AVE_FW_TEXT_CRC_T8142_26B123 0x24eb4625
+ 
++/*
++ * The M1 Max (T6001) build of encoder firmware 6070.11.1, as the macOS 13.5
++ * stub preloads it: TEXT 0xec000, DATA 0x134000. The TEXT CRC with the
++ * TEXT->DATA link cell at 0x423c zeroed.
++ */
++#define AVE_FW_TEXT_CRC_T6001_6070 0x65d16c38
++
+ struct ave_ctx;
+ 
+ /* Register offsets for the shared 0x40 coprocessor architecture. */
+@@ -458,6 +465,9 @@ struct ave_frame_result {
+ #define AVE_6070_LOWRES_RESULTS 4
+ #define AVE_6070_AVC_ENTROPY_TILES 2
+ 
++/* H.265 QpBdOffsetY/C for 10-bit (6 * (10 - 8)). */
++#define AVE_QP_BD_OFFSET_10 12
++
+ /* Fixed 6070 host-interface allocations, independent of picture geometry. */
+ #define AVE_6070_CLIENT_MEM_BYTES SZ_1M
+ #define AVE_6070_CODED_HEADER_BYTES 0x23000
+diff --git a/drivers/media/platform/apple/ave/tests/run.py b/drivers/media/platform/apple/ave/tests/run.py
+index a51347bdd..4c9bea7be 100644
+--- a/drivers/media/platform/apple/ave/tests/run.py
++++ b/drivers/media/platform/apple/ave/tests/run.py
+@@ -56,7 +56,8 @@ def build(src, out, baseline):
+             code += m[0] + '\n'
+     # Later firmware builds; an older baseline does not define them.
+     for name in ('AVE_MCTF_BUFS', 'AVE_MCTF_IN_BUFS',
+-                 'AVE_MCTF_OUT_BUFS', 'AVE_MCTF_POOL_LENT', 'AVE_MCTF_POOL_READY'):
++                 'AVE_MCTF_OUT_BUFS', 'AVE_MCTF_POOL_LENT', 'AVE_MCTF_POOL_READY',
++                 'AVE_QP_BD_OFFSET_10'):
+         m = re.search(r'^#define ' + name + r'\s+[^\n]+', header, re.M)
+         if m:
+             code += m[0] + '\n'
+diff --git a/drivers/media/platform/apple/ave/tests/test.c b/drivers/media/platform/apple/ave/tests/test.c
+index 895a38c38..529cb601f 100644
+--- a/drivers/media/platform/apple/ave/tests/test.c
++++ b/drivers/media/platform/apple/ave/tests/test.c
+@@ -66,6 +66,16 @@ static void facts(void)
+ 	assert(!ave_layout_for_crc(0x2ce7359e));
+ 	assert(ave_layout_for_crc(0x69c54454) == &ave_layout_9003_78_0);
+ 	assert(ave_fw_check_build(&dev) == -EOPNOTSUPP);
++
++	/* The M1 Max image runs the M1 Pro's 6070.11.1 command layout. */
++	dev.text_crc = AVE_FW_TEXT_CRC_T6001_6070;
++	dev.layout = ave_layout_for_crc(dev.text_crc);
++	assert(dev.layout == &ave_layout_6070_11_1);
++	assert(ave_fw_check_build(&dev) == 0);
++	dev.text_crc = 0x460c7a7c;
++	dev.layout = ave_layout_for_crc(dev.text_crc);
++	assert(ave_fw_check_build(&dev) == 0);
++
+ 	dev.text_crc = 0x69c54454;
+ 	assert(ave_fw_check_build(&dev) == -EOPNOTSUPP);
+ 	dev.layout = ave_layout_for_crc(dev.text_crc);
+diff --git a/drivers/media/platform/apple/prores/apple-prores-desc.c b/drivers/media/platform/apple/prores/apple-prores-desc.c
+index f73923e58..69e3d8ed9 100644
+--- a/drivers/media/platform/apple/prores/apple-prores-desc.c
++++ b/drivers/media/platform/apple/prores/apple-prores-desc.c
+@@ -200,10 +200,11 @@ EXPORT_SYMBOL_IF_KUNIT(apr_dc_scale_reg);
+ #define D_FH_WIDTH		0x084
+ #define D_FH_HEIGHT		0x086
+ #define D_FH_FORMAT		0x088
+-#define D_FH_PRIMARIES		0x089
+-#define D_FH_TRANSFER		0x08a
+-#define D_FH_MATRIX		0x08b
+-#define D_FH_ALPHA		0x08c
++/* 0x089: aspect and frame rate, both unspecified (zero). */
++#define D_FH_PRIMARIES		0x08a
++#define D_FH_TRANSFER		0x08b
++#define D_FH_MATRIX		0x08c
++#define D_FH_ALPHA		0x08d
+ #define D_FH_FLAGS		0x08f
+ #define D_FH_BYTES		0x94
+ /* Rate control: coefficient budgets in bytes per macroblock, Q3 */
+diff --git a/drivers/media/platform/apple/prores/apple-prores-test.c b/drivers/media/platform/apple/prores/apple-prores-test.c
+index b2f1f22c7..952d074e0 100644
+--- a/drivers/media/platform/apple/prores/apple-prores-test.c
++++ b/drivers/media/platform/apple/prores/apple-prores-test.c
+@@ -85,7 +85,7 @@ static struct apr_frame apr_test_frame(void)
+ 		.luma_stride = 640, .chroma_stride = 640,
+ 		.luma = 0x10000100000ULL, .chroma = 0x10000200000ULL,
+ 		.output = 0x10000400000ULL, .output_size = SZ_1M,
+-		.primaries = 1, .transfer = 1, .matrix = 1,
++		.primaries = 1, .transfer = 16, .matrix = 9,
+ 	};
+ }
+ 
+@@ -113,8 +113,12 @@ static void apr_test_desc_422(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, get_unaligned_be16(d + 0x84), 320);
+ 	KUNIT_EXPECT_EQ(test, get_unaligned_be16(d + 0x86), 240);
+ 	KUNIT_EXPECT_EQ(test, d[0x88], 0x80);
+-	KUNIT_EXPECT_EQ(test, d[0x89], 1);
+-	KUNIT_EXPECT_EQ(test, d[0x8b], 1);
++	KUNIT_EXPECT_EQ(test, d[0x89], 0);
++	KUNIT_EXPECT_EQ(test, d[0x8a], f.primaries);
++	KUNIT_EXPECT_EQ(test, d[0x8b], f.transfer);
++	KUNIT_EXPECT_EQ(test, d[0x8c], f.matrix);
++	KUNIT_EXPECT_EQ(test, d[0x8d], 0);
++	KUNIT_EXPECT_EQ(test, d[0x8e], 0);
+ 	KUNIT_EXPECT_EQ(test, d[0x8f], 0x03);
+ 	/* 20 macroblocks per row: two 8-wide slices and one 4-wide. */
+ 	KUNIT_EXPECT_EQ(test, get_unaligned_be16(d + 0x78), 45);
+diff --git a/drivers/pmdomain/apple/pmp-report.c b/drivers/pmdomain/apple/pmp-report.c
+index 98f6f98a7..3e6d65c52 100644
+--- a/drivers/pmdomain/apple/pmp-report.c
++++ b/drivers/pmdomain/apple/pmp-report.c
+@@ -3491,6 +3491,8 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
+ 			goto err_free;
+ 		}
+ 		ent->no_ack = of_property_read_bool(node, "apple,no-ack");
++	} else {
++		ent->no_ack = of_property_read_bool(node, "apple,no-ack");
+ 	}
+ 	ent->sleep_release = of_property_read_bool(node, "apple,release-for-sleep");
+ 	if (of_property_present(node, "apple,dvfs")) {

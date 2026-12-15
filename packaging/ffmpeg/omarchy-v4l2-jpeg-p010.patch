@@ -1,0 +1,108 @@
+diff --git i/configure w/configure
+index 24784cc..491dfc7 100644
+--- i/configure
++++ w/configure
+@@ -3655,6 +3655,7 @@ mjpeg_cuvid_decoder_deps="cuvid"
+ mjpeg_qsv_decoder_select="qsvdec"
+ mjpeg_qsv_encoder_deps="libmfx"
+ mjpeg_qsv_encoder_select="qsvenc"
++mjpeg_v4l2m2m_encoder_deps="v4l2_m2m"
+ mjpeg_vaapi_encoder_deps="VAEncPictureParameterBufferJPEG"
+ mjpeg_vaapi_encoder_select="cbs_jpeg jpegtables vaapi_encode"
+ mp3_mf_encoder_deps="mediafoundation"
+diff --git i/libavcodec/Makefile w/libavcodec/Makefile
+index 859492d..84d6978 100644
+--- i/libavcodec/Makefile
++++ w/libavcodec/Makefile
+@@ -542,6 +542,7 @@ OBJS-$(CONFIG_MJPEG_ENCODER)           += mjpegenc.o mjpegenc_common.o \
+ OBJS-$(CONFIG_MJPEGB_DECODER)          += mjpegbdec.o
+ OBJS-$(CONFIG_MJPEG_CUVID_DECODER)     += cuviddec.o
+ OBJS-$(CONFIG_MJPEG_QSV_ENCODER)       += qsvenc_jpeg.o
++OBJS-$(CONFIG_MJPEG_V4L2M2M_ENCODER)  += v4l2_m2m_enc.o
+ OBJS-$(CONFIG_MJPEG_VAAPI_ENCODER)     += vaapi_encode_mjpeg.o
+ OBJS-$(CONFIG_MLP_DECODER)             += mlpdec.o mlpdsp.o
+ OBJS-$(CONFIG_MLP_ENCODER)             += mlpenc.o mlp.o
+diff --git i/libavcodec/allcodecs.c w/libavcodec/allcodecs.c
+index d158c96..afa58b6 100644
+--- i/libavcodec/allcodecs.c
++++ w/libavcodec/allcodecs.c
+@@ -904,6 +904,7 @@ extern const FFCodec ff_libkvazaar_encoder;
+ extern const FFCodec ff_mjpeg_cuvid_decoder;
+ extern const FFCodec ff_mjpeg_qsv_encoder;
+ extern const FFCodec ff_mjpeg_qsv_decoder;
++extern const FFCodec ff_mjpeg_v4l2m2m_encoder;
+ extern const FFCodec ff_mjpeg_vaapi_encoder;
+ extern const FFCodec ff_mp3_mediacodec_decoder;
+ extern const FFCodec ff_mp3_mf_encoder;
+diff --git i/libavcodec/v4l2_context.c w/libavcodec/v4l2_context.c
+index 3b3f4d5..37b5a66 100644
+--- i/libavcodec/v4l2_context.c
++++ w/libavcodec/v4l2_context.c
+@@ -558,13 +558,14 @@ static int v4l2_get_coded_format(V4L2Context* ctx, uint32_t *p)
+         if (ret)
+             return AVERROR(EINVAL);
+ 
+-        if (fdesc.pixelformat == v4l2_fmt)
++        if (fdesc.pixelformat == v4l2_fmt ||
++            (ctx->av_codec_id == AV_CODEC_ID_MJPEG && fdesc.pixelformat == V4L2_PIX_FMT_JPEG))
+             break;
+ 
+         fdesc.index++;
+     }
+ 
+-    *p = v4l2_fmt;
++    *p = fdesc.pixelformat;
+ 
+     return 0;
+ }
+diff --git i/libavcodec/v4l2_fmt.c w/libavcodec/v4l2_fmt.c
+index ae60b1a..c98b0a5 100644
+--- i/libavcodec/v4l2_fmt.c
++++ w/libavcodec/v4l2_fmt.c
+@@ -59,6 +59,9 @@ static const struct fmt_conversion {
+     { AV_FMT(YUV410P),     AV_CODEC(RAWVIDEO),    V4L2_FMT(YUV410) },
+     { AV_FMT(YUV410P),     AV_CODEC(RAWVIDEO),    V4L2_FMT(YVU410) },
+     { AV_FMT(NV12),        AV_CODEC(RAWVIDEO),    V4L2_FMT(NV12) },
++#ifdef V4L2_PIX_FMT_P010
++    { AV_FMT(P010LE),      AV_CODEC(RAWVIDEO),    V4L2_FMT(P010) },
++#endif
+     { AV_FMT(NONE),        AV_CODEC(MJPEG),       V4L2_FMT(MJPEG) },
+     { AV_FMT(NONE),        AV_CODEC(MJPEG),       V4L2_FMT(JPEG) },
+ #ifdef V4L2_PIX_FMT_SRGGB8
+diff --git i/libavcodec/v4l2_m2m_enc.c w/libavcodec/v4l2_m2m_enc.c
+index 6adbd44..b845192 100644
+--- i/libavcodec/v4l2_m2m_enc.c
++++ w/libavcodec/v4l2_m2m_enc.c
+@@ -227,6 +227,9 @@ static int v4l2_prepare_encoder(V4L2m2mContext *s)
+      */
+     v4l2_subscribe_eos_event(s);
+ 
++    if (avctx->codec_id == AV_CODEC_ID_MJPEG)
++        return 0;
++
+     ret = v4l2_check_b_frame_support(s);
+     if (ret)
+         return ret;
+@@ -325,7 +328,7 @@ static int v4l2_send_frame(AVCodecContext *avctx, const AVFrame *frame)
+     V4L2Context *const output = &s->output;
+ 
+ #ifdef V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME
+-    if (frame && frame->pict_type == AV_PICTURE_TYPE_I)
++    if (avctx->codec_id != AV_CODEC_ID_MJPEG && frame && frame->pict_type == AV_PICTURE_TYPE_I)
+         v4l2_set_ext_ctrl(s, MPEG_CID(FORCE_KEY_FRAME), 0, "force key frame", 1);
+ #endif
+ 
+@@ -497,7 +500,7 @@ static const FFCodecDefault v4l2_m2m_defaults[] = {
+         .defaults       = v4l2_m2m_defaults, \
+         .p.capabilities = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DELAY, \
+         .color_ranges   = AVCOL_RANGE_MPEG | \
+-                          ((CODEC) == AV_CODEC_ID_HEVC ? AVCOL_RANGE_JPEG : 0), \
++                          (((CODEC) == AV_CODEC_ID_HEVC || (CODEC) == AV_CODEC_ID_MJPEG) ? AVCOL_RANGE_JPEG : 0), \
+         .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE | \
+                           FF_CODEC_CAP_INIT_CLEANUP, \
+         .p.wrapper_name = "v4l2m2m", \
+@@ -509,3 +512,4 @@ M2MENC(h264, "H.264", options,       AV_CODEC_ID_H264);
+ M2MENC(hevc, "HEVC",  options,       AV_CODEC_ID_HEVC);
+ M2MENC(vp8,  "VP8",   options,       AV_CODEC_ID_VP8);
+ M2MENC(prores, "ProRes", prores_options, AV_CODEC_ID_PRORES);
++M2MENC(mjpeg, "Motion JPEG", options, AV_CODEC_ID_MJPEG);

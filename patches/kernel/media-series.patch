@@ -1,0 +1,2329 @@
+From f1ea75784c4d0fd3ebf7ec2abe5975f933a4077f Mon Sep 17 00:00:00 2001
+From: Aurora media build <aurora-media@localhost>
+Date: Mon, 14 Dec 2026 16:06:01 -0600
+Subject: [PATCH 1/5] Backport Aurora media support to the Omarchy DDC kernel
+
+---
+ Documentation/admin-guide/media/apple-ave.rst |   4 +
+ .../boot/dts/apple/t6001-peripherals.dtsi     |  14 +-
+ arch/arm64/boot/dts/apple/t6001.dtsi          | 152 +++++++++++++++++-
+ arch/arm64/boot/dts/apple/t600x-die0.dtsi     |  30 ++--
+ drivers/media/platform/apple/ave/abi.rst      |   5 +-
+ .../media/platform/apple/ave/ave-abi-test.c   | 129 ++++++++++++++-
+ drivers/media/platform/apple/ave/ave-drv.c    |  20 ++-
+ drivers/media/platform/apple/ave/ave-fw.c     |  38 ++++-
+ drivers/media/platform/apple/ave/ave-layout.c |   6 +-
+ drivers/media/platform/apple/ave/ave-layout.h |   2 +-
+ drivers/media/platform/apple/ave/ave-sess.c   |  15 +-
+ drivers/media/platform/apple/ave/ave-v4l2.c   |  22 +--
+ drivers/media/platform/apple/ave/ave-writer.c |  13 +-
+ drivers/media/platform/apple/ave/ave.h        |  10 ++
+ drivers/media/platform/apple/ave/tests/run.py |   3 +-
+ drivers/media/platform/apple/ave/tests/test.c |  10 ++
+ .../platform/apple/prores/apple-prores-desc.c |   9 +-
+ .../platform/apple/prores/apple-prores-test.c |  10 +-
+ drivers/pmdomain/apple/pmp-report.c           |   2 +
+ 19 files changed, 425 insertions(+), 69 deletions(-)
+
+diff --git a/Documentation/admin-guide/media/apple-ave.rst b/Documentation/admin-guide/media/apple-ave.rst
+index 52a44eaaa..0555dad87 100644
+--- a/Documentation/admin-guide/media/apple-ave.rst
++++ b/Documentation/admin-guide/media/apple-ave.rst
+@@ -49,6 +49,10 @@ T6000 (M1 Pro) and T8112 (M2) have probe-only support in this driver. Their
+ device tree nodes and both encoder DARTs remain disabled. The firmware
+ handoff must reserve their preloaded TEXT (0xd0000 bytes) and DATA
+ (0x128000 bytes), preserve the ADT remap addresses and export both CRCs.
++The M1 Max (T6001) encoder matches as T6000 but gets its own build of the
++firmware, with TEXT 0xec000 and DATA 0x134000 bytes and TEXT CRC
++``65d16c38``; the segment sizes select the build and only that CRC is
++admitted with them.
+ An enabled node with a valid handoff may bind, but encoding is refused with
+ an informational message until per-SoC command constants, MCC DSID and the
+ firmware CRCs have been qualified. The T8140 command constants are never a
+diff --git a/arch/arm64/boot/dts/apple/t6001-peripherals.dtsi b/arch/arm64/boot/dts/apple/t6001-peripherals.dtsi
+index d5f8b4f31..0f4ad1977 100644
+--- a/arch/arm64/boot/dts/apple/t6001-peripherals.dtsi
++++ b/arch/arm64/boot/dts/apple/t6001-peripherals.dtsi
+@@ -76,7 +76,11 @@ jpeg0: jpeg@409000000 {
+ 		reg = <0x4 0x09000000 0x0 0x4000>;
+ 		interrupt-parent = <&aic>;
+ 		interrupts = <AIC_IRQ 0 1076 IRQ_TYPE_LEVEL_HIGH>;
++#ifdef APPLE_USE_PMP
++		power-domains = <&pmp_report_jpg>;
++#else
+ 		power-domains = <&ps_jpg>;
++#endif
+ 		clocks = <&peripheral_clocks 354>, <&peripheral_clocks 355>;
+ 		iommus = <&jpeg0_dart 0>;
+ 		status = "okay";
+@@ -97,7 +101,11 @@ jpeg1: jpeg@409008000 {
+ 		reg = <0x4 0x09008000 0x0 0x4000>;
+ 		interrupt-parent = <&aic>;
+ 		interrupts = <AIC_IRQ 0 1081 IRQ_TYPE_LEVEL_HIGH>;
++#ifdef APPLE_USE_PMP
++		power-domains = <&pmp_report_jpg>;
++#else
+ 		power-domains = <&ps_jpg>;
++#endif
+ 		clocks = <&peripheral_clocks 354>, <&peripheral_clocks 355>;
+ 		iommus = <&jpeg1_dart 0>;
+ 		status = "okay";
+@@ -206,7 +214,7 @@ ave1_dma: dma-controller@507020000 {
+ 	};
+ 
+ 	ave1_dart1: iommu@507030000 {
+-		compatible = "apple,t6000-dart", "apple,t8110-dart";
++		compatible = "apple,t6000-dart";
+ 		reg = <0x5 0x07030000 0x0 0x4000>;
+ 		interrupt-parent = <&aic>;
+ 		interrupts = <AIC_IRQ 0 1038 IRQ_TYPE_LEVEL_HIGH>;
+@@ -216,7 +224,7 @@ ave1_dart1: iommu@507030000 {
+ 	};
+ 
+ 	ave1_dart0: iommu@507040000 {
+-		compatible = "apple,t6000-dart", "apple,t8110-dart";
++		compatible = "apple,t6000-dart";
+ 		reg = <0x5 0x07040000 0x0 0x4000>;
+ 		interrupt-parent = <&aic>;
+ 		interrupts = <AIC_IRQ 0 1038 IRQ_TYPE_LEVEL_HIGH>;
+@@ -230,7 +238,7 @@ ave1: video-codec@507100000 {
+ 		reg = <0x5 0x07100000 0x0 0x45c000>,
+ 		      <0x5 0x07050000 0x0 0x8000>,
+ 		      <0x5 0x07800000 0x0 0x800000>,
+-		      <0x2 0x8e680260 0x0 0x7dc4>,
++		      <0x2 0x8e688000 0x0 0x24>,
+ 		      <0x5 0x06000000 0x0 0x1000000>;
+ 		interrupt-parent = <&aic>;
+ 		interrupts = <AIC_IRQ 0 1041 IRQ_TYPE_LEVEL_HIGH>,
+diff --git a/arch/arm64/boot/dts/apple/t6001.dtsi b/arch/arm64/boot/dts/apple/t6001.dtsi
+index ff8a5a2f4..717a03d07 100644
+--- a/arch/arm64/boot/dts/apple/t6001.dtsi
++++ b/arch/arm64/boot/dts/apple/t6001.dtsi
+@@ -22,6 +22,17 @@
+ 
+ #define APPLE_T600X_NON_ULTRA
+ 
++#ifndef APPLE_T6000_SUBSET
++/*
++ * The PMP manages system power states on every M1 Max: m1n1 boots it, it
++ * takes over the fabric and DCS p-states, and the GPU's AGX vote, the CPU
++ * memory floor and the AVD, JPEG, scaler and video encoder report to it.
++ * The PMP firmware, its DVFS domain table and the report layout are the
++ * SoC's, the same on every T6001 board.
++ */
++#define APPLE_USE_PMP
++#endif
++
+ #include "t600x-common.dtsi"
+ 
+ / {
+@@ -150,13 +161,105 @@ &ane {
+ };
+ 
+ #ifndef APPLE_T6000_SUBSET
++/*
++ * T6001 South PMGR includes ps_prores at offset 0xc000 (ADT /arm-io/pmgr
++ * reg[3] size 0x74000, ps-reg[18] offset 0xc000); extend past the shared
++ * 0xc000 base size so ps_prores and apr1 probe cleanly.
++ */
++&pmgr_south {
++	reg = <0x2 0x8e680000 0 0xc004>;
++};
++
++/*
++ * DRAM interface class for M1 Max: 512-bit LPDDR5-6400, the 400 GB/s class.
++ * As on T6000, width and maximum rate are inferred from topology and the
++ * published bandwidth class, and lower-state rates remain unqualified; the
++ * PMP's DVFS domain table lists four DCS states. State IDs below describe
++ * firmware DCS states, not PMGR codes.
++ *
++ * The report only validates this description and publishes it read-only
++ * (its dram/ sysfs group); nothing else reads it.
++ */
++/ {
++	dram_opp: opp-table-dram {
++		compatible = "operating-points-v2-apple-dram";
++		opp-shared;
++
++		opp-0 {
++			opp-level = <0>;
++		};
++
++		opp-1 {
++			opp-level = <1>;
++		};
++
++		opp-2 {
++			opp-level = <2>;
++		};
++
++		opp-3 {
++			opp-level = <3>;
++			opp-hz = /bits/ 64 <3200000000>;
++			apple,data-rate = /bits/ 64 <6400000000>;
++		};
++	};
++};
++
++&pmp_report {
++	operating-points-v2 = <&dram_opp>;
++	apple,dram-type = "lpddr5";
++	apple,data-bus-width = <512>;
++	apple,dcs-state-count = <4>;
++	apple,peak-bandwidth-bytes-per-second = /bits/ 64 <409600000000>;
++	apple,bandwidth-class-bytes-per-second = /bits/ 64 <400000000000>;
++};
++
++#ifdef APPLE_USE_PMP
++/*
++ * With the PMP managing DCS and fabric, CPU-only load stays at the idle
++ * memory state; the CPU clients' floor raises it while the CPUs are busy:
++ * request class 0x21 (DRAM) at 3 and class 0x25 (fabric) at 2, the top of
++ * the four DCS and three fabric states in this SoC's PMP DVFS domain table,
++ * as on T6000.
++ *
++ * The video encoder, AVD, the JPEG codecs and the scaler also report to the
++ * PMP while they are powered. The bootloader fills each entry's performance
++ * levels from this machine's ADT (apple,adt-dvfs); an entry it leaves
++ * unfilled sends the power request only.
++ */
++&pmp_report {
++	apple,pmp-tables = <&pmp>;
++	apple,cpu-memory-floor = <0x21 3 0x25 2>;
++};
++
++&pmp_report_venc_sys {
++	apple,adt-dvfs;
++	status = "okay";
++};
++
++&pmp_report_avd_sys {
++	apple,adt-dvfs;
++};
++
++&pmp_report_jpg {
++	apple,adt-dvfs;
++};
++
++&pmp_report_msr0 {
++	apple,adt-dvfs;
++	status = "okay";
++};
++
++#endif
++
+ #include "t6001-peripherals.dtsi"
+ #include "t6001-aux-spmi.dtsi"
+ #include "t6001-display-extra.dtsi"
+ 
+ /*
+- * The die 0 video encoder is the M1 Pro's: the bootloader hands it the
+- * firmware iBoot preloads, and without that handoff the driver refuses
++ * Both video encoders run the firmware iBoot preloads, each its own copy.
++ * The bootloader hands each one its copy, matched by address, and leaves
++ * an encoder off when it cannot; without that handoff the driver refuses
+  * the reservation and the encoder stays off.
+  */
+ &ave_dart0 {
+@@ -169,5 +272,50 @@ &ave_dart1 {
+ 
+ &ave {
+ 	status = "okay";
++#ifdef APPLE_USE_PMP
++	power-domains = <&ps_venc_dma>, <&ps_venc_pipe4>,
++			<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>,
++			<&pmp_report_venc_sys>;
++	power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
++#endif
++};
++
++#ifdef APPLE_USE_PMP
++&scaler0 {
++	power-domains = <&pmp_report_msr0>, <&ps_msr0_ase_core>;
++};
++#endif
++
++&ave1_dart0 {
++	status = "okay";
++};
++
++&ave1_dart1 {
++	status = "okay";
++};
++
++&ave1 {
++	status = "okay";
++};
++
++/*
++ * Both ProRes codecs are the same APR a0 block as the M1 Pro's APR0
++ * (compatible apple,t6000-prores, same DART and SCODEC/PRORES power
++ * domains), so they are enabled wherever the SoC has them.
++ */
++&apr0_dart {
++	status = "okay";
++};
++
++&apr0 {
++	status = "okay";
++};
++
++&apr1_dart {
++	status = "okay";
++};
++
++&apr1 {
++	status = "okay";
+ };
+ #endif
+diff --git a/arch/arm64/boot/dts/apple/t600x-die0.dtsi b/arch/arm64/boot/dts/apple/t600x-die0.dtsi
+index 5e1df81ed..2f7678867 100644
+--- a/arch/arm64/boot/dts/apple/t600x-die0.dtsi
++++ b/arch/arm64/boot/dts/apple/t600x-die0.dtsi
+@@ -244,61 +244,63 @@ pmp_report_scodec: report@14 {
+ 			status = "disabled";
+ 		};
+ 
+-		pmp_report_afnc4_ioa: report@1d {
++		pmp_report_afnc4_ioa: report@1a {
+ 			compatible = "apple,t6000-pmp-v2-report-entry";
+-			reg = <0x1d>;
++			reg = <0x1a>;
+ 			label = "pmp-afnc4-ioa";
+ 			#power-domain-cells = <0>;
+ 			apple,always-on;
++			apple,no-ack;
+ 		};
+ 
+-		pmp_report_afnc5_ioa: report@1e {
++		pmp_report_afnc5_ioa: report@1b {
+ 			compatible = "apple,t6000-pmp-v2-report-entry";
+-			reg = <0x1e>;
++			reg = <0x1b>;
+ 			label = "pmp-afnc5-ioa";
+ 			#power-domain-cells = <0>;
+ 			apple,always-on;
++			apple,no-ack;
+ 		};
+ 
+-		pmp_report_dispext2: report@20 {
++		pmp_report_dispext2: report@1d {
+ 			compatible = "apple,t6000-pmp-v2-report-entry";
+-			reg = <0x20>;
++			reg = <0x1d>;
+ 			label = "pmp-dispext2";
+ 			#power-domain-cells = <0>;
+ 			power-domains = <&ps_dispext2_cpu0>;
+ 			status = "disabled";
+ 		};
+ 
+-		pmp_report_dispext3: report@21 {
++		pmp_report_dispext3: report@1e {
+ 			compatible = "apple,t6000-pmp-v2-report-entry";
+-			reg = <0x21>;
++			reg = <0x1e>;
+ 			label = "pmp-dispext3";
+ 			#power-domain-cells = <0>;
+ 			power-domains = <&ps_dispext3_cpu0>;
+ 			status = "disabled";
+ 		};
+ 
+-		pmp_report_venc1: report@22 {
++		pmp_report_venc1: report@1f {
+ 			compatible = "apple,t6000-pmp-v2-report-entry";
+-			reg = <0x22>;
++			reg = <0x1f>;
+ 			label = "pmp-venc1";
+ 			#power-domain-cells = <0>;
+ 			power-domains = <&ps_venc1_sys>;
+ 			status = "disabled";
+ 		};
+ 
+-		pmp_report_msr1: report@23 {
++		pmp_report_msr1: report@20 {
+ 			compatible = "apple,t6000-pmp-v2-report-entry";
+-			reg = <0x23>;
++			reg = <0x20>;
+ 			label = "pmp-msr1";
+ 			#power-domain-cells = <0>;
+ 			power-domains = <&ps_msr1>;
+ 			status = "disabled";
+ 		};
+ 
+-		pmp_report_prores: report@24 {
++		pmp_report_prores: report@21 {
+ 			compatible = "apple,t6000-pmp-v2-report-entry";
+-			reg = <0x24>;
++			reg = <0x21>;
+ 			label = "pmp-prores";
+ 			#power-domain-cells = <0>;
+ 			power-domains = <&ps_prores>;
+diff --git a/drivers/media/platform/apple/ave/abi.rst b/drivers/media/platform/apple/ave/abi.rst
+index 10cae4525..5e0a73b7e 100644
+--- a/drivers/media/platform/apple/ave/abi.rst
++++ b/drivers/media/platform/apple/ave/abi.rst
+@@ -15,8 +15,9 @@ at 1920x1080 with B-frames enabled/disabled, and 3840x2160 with B-frames enabled
+ They compare both deterministic synthetic DART addresses and masked images.
+ The constant image tables in ave-image.c are unchanged by this refactor.
+ 
+-6070.11.1 is selected only for T6000 TEXT CRC 460c7a7c or T8112 TEXT CRC 25bfd039,
+-with the corresponding SoC identity. Boot, seven-channel discovery, Config,
++6070.11.1 is selected only for T6000 TEXT CRC 460c7a7c, the T6001 (M1 Max) build's
++65d16c38 under the same T6000 match, or T8112 TEXT CRC 25bfd039, with the
++corresponding SoC identity. Boot, seven-channel discovery, Config,
+ Open, Close and scratch-confirmed Halt are implemented from the clean derived
+ SPEC-6070-lifecycle.md ledger. Start and ordinary Process writers implement the
+ clean revision-2/P1 field ledgers: fixed-capacity address banks, split output
+diff --git a/drivers/media/platform/apple/ave/ave-abi-test.c b/drivers/media/platform/apple/ave/ave-abi-test.c
+index 1698e8a97..847f03116 100644
+--- a/drivers/media/platform/apple/ave/ave-abi-test.c
++++ b/drivers/media/platform/apple/ave/ave-abi-test.c
+@@ -1461,7 +1461,7 @@ static void ave_6070_variants(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, ave_t6000.device_type, 11U);
+ 	KUNIT_EXPECT_EQ(test, ave_t6000.boot_arg_value, 0x400U);
+ 	KUNIT_EXPECT_EQ(test, ave_t6000.timebase_multiplier, 1000000U);
+-	KUNIT_EXPECT_EQ(test, ave_t6000.text_crc, 0x460c7a7cU);
++	KUNIT_EXPECT_EQ(test, ave_t6000.builds[0].text_crc, 0x460c7a7cU);
+ 	KUNIT_EXPECT_EQ(test, ave_t6000.mbox_idle, 0x38U);
+ 	KUNIT_EXPECT_EQ(test, ave_t8112.boot_device_id, 18U);
+ 	KUNIT_EXPECT_EQ(test, ave_t8112.device_type, 15U);
+@@ -1633,6 +1633,69 @@ static void ave_t8112_26b123_build(struct kunit *test)
+ 			    &ave_layout_6070_11_1);
+ }
+ 
++/*
++ * The M1 Max's encoder matches as the M1 Pro's and runs a larger build of
++ * the same firmware: its segment sizes pick that build, and only that
++ * build's CRC is admitted with them.
++ */
++static void ave_t6001_build(struct kunit *test)
++{
++	const u32 off = ave_t6000.text_link_cell, size = off + 0x100;
++	const struct ave_fw_build *pro, *max;
++	u8 *text = kunit_kzalloc(test, size, GFP_KERNEL);
++	u32 image, crc;
++
++	KUNIT_ASSERT_NOT_NULL(test, text);
++	KUNIT_ASSERT_EQ(test, ave_t6000.build_count, 2U);
++	pro = &ave_t6000.builds[0];
++	max = &ave_t6000.builds[1];
++	KUNIT_EXPECT_EQ(test, pro->text_size, 0xd0000U);
++	KUNIT_EXPECT_EQ(test, pro->data_size, 0x128000U);
++	KUNIT_EXPECT_EQ(test, max->text_size, 0xec000U);
++	KUNIT_EXPECT_EQ(test, max->data_size, 0x134000U);
++	KUNIT_EXPECT_EQ(test, max->text_crc, 0x65d16c38U);
++	/* No per-boot word: the CRCs match as they are. */
++	KUNIT_EXPECT_EQ(test, pro->text_boot_word, 0U);
++	KUNIT_EXPECT_EQ(test, max->text_boot_word, 0U);
++	/* Both 22G74 builds use one start. */
++	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6000, 0xd0000, 0x128000),
++			    &ave_t6000);
++	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6000, 0xec000, 0x134000),
++			    &ave_t6000);
++
++	/*
++	 * Each build's sizes, never mixed or other ones. The two builds' sizes
++	 * differ, so the probe wants each one's own CRC with them.
++	 */
++	KUNIT_EXPECT_TRUE(test, ave_fw_sizes_match(&ave_t6000, 0xd0000, 0x128000));
++	KUNIT_EXPECT_TRUE(test, ave_fw_sizes_match(&ave_t6000, 0xec000, 0x134000));
++	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(&ave_t6000, 0xec000, 0x128000));
++	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(&ave_t6000, 0xd0000, 0x134000));
++	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(&ave_t6000, 0xf0000, 0x134000));
++	KUNIT_EXPECT_EQ(test, pro->text_crc, 0x460c7a7cU);
++
++	/*
++	 * DATA follows the M1 Max's TEXT, and the loader puts its
++	 * address in the link cell; the identity hashes the cell as zero.
++	 */
++	for (u32 i = 0; i < size; i++)
++		text[i] = i * 5 + 1;
++	memset(text + off, 0, 8);
++	image = crc32_le(~0U, text, size) ^ ~0U;
++	put_unaligned_le64(max->text_size, text + off);
++	KUNIT_EXPECT_EQ(test, ave_fw_text_id_crc(text, size, off, max->text_size,
++						 &crc), 0);
++	KUNIT_EXPECT_EQ(test, crc, image);
++	/* The M1 Pro's DATA address there is a different TEXT. */
++	put_unaligned_le64(pro->text_size, text + off);
++	KUNIT_EXPECT_EQ(test, ave_fw_text_id_crc(text, size, off, max->text_size,
++						 &crc), -ENODEV);
++
++	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6001_6070),
++			    &ave_layout_6070_11_1);
++	KUNIT_EXPECT_NULL(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6001_6070 ^ 1));
++}
++
+ /*
+  * HEVC B flag with a PPS whose num_extra_slice_header_bits is 2. The PPS
+  * comes with the IDR access unit; the B slice after it has two extra bits
+@@ -1704,6 +1767,68 @@ static void ave_t6041_text_boot_word(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, ave_fw_text_boot_crc(text, size, size - 2, &a), -EINVAL);
+ }
+ 
++static void ave_6070_hevc_main10(struct kunit *test)
++{
++	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
++	struct ave_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
++	struct ave_session *sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
++	struct ave_6070_avc_recon_layout recon;
++	const struct ave_start_layout *sl = &ave_layout_6070_11_1.start[1];
++	const struct ave_proc_layout *pl = &ave_layout_6070_11_1.process[1];
++	size_t slen = ave_layout_6070_11_1.bytes[1][AVE_IMAGE_START];
++	size_t plen = ave_layout_6070_11_1.bytes[1][AVE_IMAGE_PROCESS];
++	u8 *start = kunit_kzalloc(test, slen, GFP_KERNEL);
++	u8 *proc = kunit_kzalloc(test, plen, GFP_KERNEL);
++
++	KUNIT_ASSERT_NOT_NULL(test, ave);
++	KUNIT_ASSERT_NOT_NULL(test, ctx);
++	KUNIT_ASSERT_NOT_NULL(test, sess);
++	KUNIT_ASSERT_NOT_NULL(test, start);
++	KUNIT_ASSERT_NOT_NULL(test, proc);
++
++	ave_test_6070_session(test, ave, ctx, sess, AVE_CODEC_HEVC, 1920, 1080);
++	sess->p.profile = 2;
++	sess->p.bit_depth = 10;
++	sess->p.sample_bytes = 2;
++	sess->p.stride = ALIGN(1920 * 2, 64);
++	sess->p.min_qp = -AVE_QP_BD_OFFSET_10;
++	sess->p.rc_mode = 3;
++	sess->p.initial_qp = 26;
++
++	KUNIT_ASSERT_EQ(test, ave_build_start(ctx, start, slen), 0);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->hevc_profile_a), 2U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->hevc_profile_b), 2U);
++	KUNIT_EXPECT_EQ(test, start[sl->hevc_compat_a + 1], 0U);
++	KUNIT_EXPECT_EQ(test, start[sl->hevc_compat_a + 2], 1U);
++	KUNIT_EXPECT_EQ(test, start[sl->hevc_compat_b + 1], 0U);
++	KUNIT_EXPECT_EQ(test, start[sl->hevc_compat_b + 2], 1U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->hevc_depth_luma), 2U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->hevc_depth_chroma), 2U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->hevc_input_depth), 10U);
++	KUNIT_EXPECT_EQ(test, start[sl->pixel_packing], 1U);
++	KUNIT_EXPECT_EQ(test, (s32)get_unaligned_le32(start + sl->min_qp), -12);
++
++	recon = ave_6070_recon_layout(1920, 1080, 10);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(start + sl->recon.address),
++			sess->ref_a[0].dma + recon.luma_data_offset);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(start + sl->recon.address + 8),
++			sess->ref_a[0].dma + recon.luma_metadata_offset);
++
++	KUNIT_ASSERT_EQ(test, ave_build_process(ctx, proc, plen, 0,
++						0x10000000ULL, 0, false, false), 0);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(proc + pl->current_recon.luma_data),
++			sess->ref_a[0].dma + recon.luma_data_offset);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(proc + pl->current_recon.chroma_data),
++			sess->ref_a[0].dma + recon.chroma_data_offset);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(proc + pl->current_recon.luma_metadata),
++			sess->ref_a[0].dma + recon.luma_metadata_offset);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(proc + pl->current_recon.chroma_metadata),
++			sess->ref_a[0].dma + recon.chroma_metadata_offset);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(proc + pl->y + 8), sess->p.stride);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(proc + pl->uv),
++			0x10000000ULL + (u64)sess->p.stride * 1080);
++}
++
+ /*
+  * The M3 generation binds probe-only: no build is pinned, the coprocessor
+  * is never started, and nothing is encoded, whatever layout a TEXT CRC
+@@ -1732,6 +1857,7 @@ static struct kunit_case ave_abi_cases[] = {
+ 	KUNIT_CASE(ave_t6041_text_boot_word),
+ 	KUNIT_CASE(ave_9003_byte_equality), KUNIT_CASE(ave_9003_hevc_main10),
+ 	KUNIT_CASE(ave_26a428_hevc_main10),
++	KUNIT_CASE(ave_6070_hevc_main10),
+ 	KUNIT_CASE(ave_9003_speed),	    KUNIT_CASE(ave_cq_table),
+ 	KUNIT_CASE(ave_6070_images),
+ 	KUNIT_CASE(ave_6070_replies),	    KUNIT_CASE(ave_6070_frame_result),
+@@ -1748,6 +1874,7 @@ static struct kunit_case ave_abi_cases[] = {
+ 	KUNIT_CASE(ave_26b123_layout),
+ 	KUNIT_CASE(ave_t8112_26b123_build),
+ 	KUNIT_CASE(ave_hevc_bframe_extra_bits),
++	KUNIT_CASE(ave_t6001_build),
+ 	{}
+ };
+ 
+diff --git a/drivers/media/platform/apple/ave/ave-drv.c b/drivers/media/platform/apple/ave/ave-drv.c
+index bd3568d34..87f68017e 100644
+--- a/drivers/media/platform/apple/ave/ave-drv.c
++++ b/drivers/media/platform/apple/ave/ave-drv.c
+@@ -51,14 +51,28 @@ static const struct ave_coproc_regs ave_coproc_6070 = {
+ 	.keep_mappings = 0x400808,
+ };
+ 
++/*
++ * The M1 Pro (T6000) and the M1 Max (T6001) die 0 encoders, both
++ * apple,t6000-ave, start the same way and speak the 6070.11.1 command
++ * layout, but the macOS 13.5 (22G74) stub preloads each chip's own build of
++ * that firmware: the M1 Max's has TEXT 0xec000 and DATA 0x134000. The
++ * segment sizes select the build. Both builds have the TEXT->DATA link cell
++ * at 0x423c, and each one's TEXT CRC, with that cell hashed as zero, must
++ * match.
++ */
++static const struct ave_fw_build ave_t6000_builds[] = {
++	{ "22G74", 0xd0000, 0x128000, 0x460c7a7c },
++	/* The M1 Max's build */
++	{ "22G74", 0xec000, 0x134000, AVE_FW_TEXT_CRC_T6001_6070 },
++};
++
+ const struct ave_variant ave_t6000 = {
+ 	.regs = &ave_coproc_6070,
+-	.fw_text_size = 0xd0000,
+-	.fw_data_size = 0x128000,
++	.builds = ave_t6000_builds,
++	.build_count = ARRAY_SIZE(ave_t6000_builds),
+ 	.boot_device_id = 14,
+ 	.device_type = 11,
+ 	.lfs_ref_scale = 1,
+-	.text_crc = 0x460c7a7c,
+ 	.boot_arg_value = 0x400,
+ 	.timebase_multiplier = 1000000,
+ 	.text_link_cell = 0x423c,
+diff --git a/drivers/media/platform/apple/ave/ave-fw.c b/drivers/media/platform/apple/ave/ave-fw.c
+index 952267204..0ff25f8f3 100644
+--- a/drivers/media/platform/apple/ave/ave-fw.c
++++ b/drivers/media/platform/apple/ave/ave-fw.c
+@@ -48,15 +48,23 @@ static const u32 ave_known_text_crc[] = {
+ 	AVE_FW_TEXT_CRC_T8132_26B123, /* encoder firmware macOS 27.2 26B123 / T8132 */
+ 	AVE_FW_TEXT_CRC_T8142_26B123, /* encoder firmware 9013.55.1, macOS 27.2 26B123 / T8142 */
+ 	0x460c7a7c, /* encoder firmware 6070.11.1 / T6000 */
++	AVE_FW_TEXT_CRC_T6001_6070, /* encoder firmware 6070.11.1 / T6001 */
+ 	0x25bfd039, /* encoder firmware 6070.11.1 / T8112 */
+ };
+ 
+-static int ave_fw_chosen_crc(struct ave_dev *ave, const char *name, u32 *crc)
++static int ave_fw_dt_crc(struct ave_dev *ave, const char *name, u32 *crc)
+ {
+-	struct device_node *chosen = of_find_node_by_path("/chosen");
++	struct device_node *chosen;
+ 	const char *str;
+ 	int ret;
+ 
++	ret = of_property_read_string(ave->dev->of_node, name, &str);
++	if (!ret)
++		return kstrtou32(str, 16, crc);
++	if (ret != -EINVAL)
++		return ret;
++
++	chosen = of_find_node_by_path("/chosen");
+ 	if (!chosen)
+ 		return -ENOENT;
+ 	ret = of_property_read_string(chosen, name, &str);
+@@ -87,13 +95,29 @@ static int ave_fw_segment(struct ave_dev *ave, unsigned int index,
+ 	if (ret)
+ 		goto out;
+ 
+-	/* iommu-addresses = <&ave iova-hi iova-lo size-hi size-lo> */
++	/* iommu-addresses = <&ave iova-hi iova-lo size-hi size-lo>, ... */
+ 	prop = of_get_property(np, "iommu-addresses", &len);
+-	if (!prop || len != 5 * sizeof(u32) ||
+-	    be32_to_cpup(prop) != ave->dev->of_node->phandle) {
++	if (!prop || len < 5 * sizeof(u32) || len % (5 * sizeof(u32))) {
+ 		ret = -EINVAL;
+ 		goto out;
+ 	}
++	{
++		const __be32 *match = NULL;
++		int entries = len / (5 * sizeof(u32));
++
++		for (int i = 0; i < entries; i++) {
++			if (be32_to_cpup(prop + i * 5) ==
++			    ave->dev->of_node->phandle) {
++				match = prop + i * 5;
++				break;
++			}
++		}
++		if (!match) {
++			ret = -EINVAL;
++			goto out;
++		}
++		prop = match;
++	}
+ 	seg->phys = res.start;
+ 	seg->size = resource_size(&res);
+ 	seg->iova = of_read_number(prop + 1, 2);
+@@ -331,7 +355,7 @@ int ave_fw_probe(struct ave_dev *ave)
+ 	ret = ave_fw_crc(&ave->text, &text_crc, NULL);
+ 	if (ret)
+ 		return ret;
+-	ret = ave_fw_chosen_crc(ave, "aurora,ave-text-crc32", &want);
++	ret = ave_fw_dt_crc(ave, "aurora,ave-text-crc32", &want);
+ 	if (ret || text_crc != want)
+ 		return dev_err_probe(dev, -ENODEV,
+ 				     "firmware text differs from loader CRC\n");
+@@ -371,7 +395,7 @@ int ave_fw_probe(struct ave_dev *ave)
+ 	 * The loader records the DATA checksum before anything runs. If it
+ 	 * differs, the firmware already ran and there is no clean copy left.
+ 	 */
+-	ret = ave_fw_chosen_crc(ave, "aurora,ave-data-crc32", &want);
++	ret = ave_fw_dt_crc(ave, "aurora,ave-data-crc32", &want);
+ 	if (ret || data_crc != want) {
+ 		ret = dev_err_probe(dev, -ENODEV,
+ 				    "firmware data is not in its boot state\n");
+diff --git a/drivers/media/platform/apple/ave/ave-layout.c b/drivers/media/platform/apple/ave/ave-layout.c
+index b05103511..151b9b5db 100644
+--- a/drivers/media/platform/apple/ave/ave-layout.c
++++ b/drivers/media/platform/apple/ave/ave-layout.c
+@@ -674,7 +674,7 @@ const struct ave_fw_layout ave_layout_6070_11_1 = {
+ 			.h264_pps_fw_header = 0x10cd8,
+ 			.h264_max_mvs_per_2mb = 0x70,
+ 			.h264_adapt_b = 0x7d,
+-			.h264_pixel_packing = 0xfce8,
++			.pixel_packing = 0xfce8,
+ 			.h264_transform_mode = 0xfcec,
+ 			.h264_skip_mode = 0xfcf0,
+ 			.h264_input_bit_depth = 0xfd20,
+@@ -753,6 +753,7 @@ const struct ave_fw_layout ave_layout_6070_11_1 = {
+ 			.coded_w = 0x60,
+ 			.coded_h = 0x64,
+ 			.ref_compression = 0xfd7d,
++			.pixel_packing = 0xfce8,
+ 			.hevc_refs = 0xfd2c,
+ 			.hevc_profile_a = 0x105d0,
+ 			.hevc_compat_a = 0x105d4,
+@@ -990,7 +991,8 @@ const struct ave_fw_layout *ave_layout_for_crc(u32 crc)
+ 	if (crc == AVE_FW_TEXT_CRC_9003_78_0 || crc == AVE_FW_TEXT_CRC_T6040_25G83 ||
+ 	    crc == AVE_FW_TEXT_CRC_T6041_25G83)
+ 		return &ave_layout_9003_78_0;
+-	if (crc == 0x460c7a7c || crc == 0x25bfd039)
++	if (crc == 0x460c7a7c || crc == AVE_FW_TEXT_CRC_T6001_6070 ||
++	    crc == 0x25bfd039)
+ 		return &ave_layout_6070_11_1;
+ 	/*
+ 	 * The macOS 27.0 build for the M5 Pro and Max, and the M5's build of the
+diff --git a/drivers/media/platform/apple/ave/ave-layout.h b/drivers/media/platform/apple/ave/ave-layout.h
+index d499102fb..7592ad056 100644
+--- a/drivers/media/platform/apple/ave/ave-layout.h
++++ b/drivers/media/platform/apple/ave/ave-layout.h
+@@ -170,6 +170,7 @@ struct ave_start_layout {
+ 	u32 codec_2588;
+ 	u32 bit_depth;
+ 	u32 ref_compression;
++	u32 pixel_packing; /* u8: 6070 unpacked 16-bit/sample 10-bit input (P010) */
+ 	u32 coded_h2;
+ 	u32 h264_profile;
+ 	u32 h264_level;
+@@ -207,7 +208,6 @@ struct ave_start_layout {
+ 	/* 6070 AVC first-picture setup. */
+ 	u32 h264_max_mvs_per_2mb;
+ 	u32 h264_adapt_b;
+-	u32 h264_pixel_packing;
+ 	u32 h264_transform_mode;
+ 	u32 h264_skip_mode;
+ 	u32 h264_input_bit_depth;
+diff --git a/drivers/media/platform/apple/ave/ave-sess.c b/drivers/media/platform/apple/ave/ave-sess.c
+index 85e3fae75..16729384f 100644
+--- a/drivers/media/platform/apple/ave/ave-sess.c
++++ b/drivers/media/platform/apple/ave/ave-sess.c
+@@ -37,8 +37,6 @@
+ #define AVE_H264_HIGH 6
+ #define AVE_HEVC_MAIN 1
+ #define AVE_HEVC_MAIN_10 2
+-/* QpBdOffset: 10-bit HEVC lets the QP go 12 below the 8-bit range. */
+-#define AVE_QP_BD_OFFSET_10 12
+ 
+ #define AVE_META_PARAMS 0xb2a4
+ #define AVE_META_SCAN_FROM 0x200
+@@ -123,7 +121,6 @@ u32 ave_cq_initial_qp(u32 quality)
+ {
+ 	return ave_cq_qp[min(quality, 100U)];
+ }
+-
+ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
+ {
+ 	bool baseline = false;
+@@ -183,12 +180,10 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
+ 				     p->sample_bytes == 2 ? "10-bit P010" : "8-bit NV12");
+ 		return -EINVAL;
+ 	}
+-	if (ctx->ave->layout->kind == AVE_LAYOUT_6070 && p->sample_bytes != 1)
+-		return -EOPNOTSUPP;
+ 	/*
+-	 * The 6070 path supports 8-bit H.264 and HEVC Main, including one B per
+-	 * P, with frame widths in whole macroblocks. Wider-than-coded widths are
+-	 * not yet supported.
++	 * The 6070 path supports 8-bit H.264 and HEVC Main/Main 10, including
++	 * one B per P, with frame widths in whole macroblocks. Wider-than-coded
++	 * widths are not yet supported.
+ 	 */
+ 	if (ctx->ave->layout->kind == AVE_LAYOUT_6070 && p->width % 16)
+ 		return -EOPNOTSUPP;
+@@ -428,9 +423,7 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
+ 		for (unsigned int i = 0; i < entropy_tiles; i++) {
+ 			ave_req(r, &n, &sess->tile[set][i], tile, 0, nomap);
+ 			ave_req(r, &n, &sess->tile_aux[set][i],
+-				fw6070 ? ave_6070_entropy_aux_size(w, h, hevc) :
+-					 ALIGN(h, 128), 0,
+-				nomap);
++				fw6070 ? tile : ALIGN(h, 128), 0, nomap);
+ 		}
+ 	if (hevc)
+ 		for (unsigned int i = 0; i < 2; i++)
+diff --git a/drivers/media/platform/apple/ave/ave-v4l2.c b/drivers/media/platform/apple/ave/ave-v4l2.c
+index 5d73737fe..2ac26b939 100644
+--- a/drivers/media/platform/apple/ave/ave-v4l2.c
++++ b/drivers/media/platform/apple/ave/ave-v4l2.c
+@@ -38,12 +38,16 @@
+ #define AVE_DEFAULT_W		1920
+ #define AVE_DEFAULT_H		1080
+ /*
+- * Buffer counts are limited so the queues of a few concurrent sessions fit
+- * the encoder's 4 GiB DART window next to their session buffers: each queue
+- * may use this much, counting every buffer at the power-of-two size the DMA
+- * layer maps it with. That is 16 OUTPUT frames at 3840x2160.
++ * Buffer counts are limited so the queues of concurrent sessions
++ * (AVE_MAX_SESSIONS = 2) fit the encoder's 4 GiB DART window next to their
++ * session buffers: each queue may use this much, counting every buffer at the
++ * power-of-two size the DMA layer maps it with. 512 MiB gives up to
++ * AVE_MAX_QUEUE_BUFS (16) OUTPUT frames for both 8-bit NV12 (16 MiB slots,
++ * 256 MiB total) and 10-bit P010 (32 MiB slots, 512 MiB total) at 3840x2160
++ * and 4096x2304, keeping headroom above AVE_MAX_SLOTS + 1 (8) for
++ * VIDIOC_CREATE_BUFS.
+  */
+-#define AVE_OUTPUT_BUDGET	(256 * SZ_1M)
++#define AVE_OUTPUT_BUDGET	(512 * SZ_1M)
+ #define AVE_CAPTURE_BUDGET	(128 * SZ_1M)
+ #define AVE_MAX_QUEUE_BUFS	16
+ #define AVE_RESTART_TRIES	10
+@@ -78,14 +82,14 @@ static bool ave_fmt_listed(const u32 *list, unsigned int n, u32 fourcc)
+ }
+ 
+ /*
+- * HEVC Main 10 (P010 input): the 9003 and the counted (26A428) layouts,
+- * whose Starts map every field that changes with bit depth. The 6070
+- * layout has none.
++ * HEVC Main 10 (P010 input): supported on 9003, counted (26A428/26B123),
++ * and 6070 layouts, whose Starts map every field that changes with bit depth.
+  */
+ static bool ave_main10_supported(const struct ave_dev *ave)
+ {
+ 	return ave->layout && (ave->layout->counted ||
+-			       ave->layout->kind == AVE_LAYOUT_9003);
++			       ave->layout->kind == AVE_LAYOUT_9003 ||
++			       ave->layout->kind == AVE_LAYOUT_6070);
+ }
+ 
+ /*
+diff --git a/drivers/media/platform/apple/ave/ave-writer.c b/drivers/media/platform/apple/ave/ave-writer.c
+index fe621ab83..6d8b3bb09 100644
+--- a/drivers/media/platform/apple/ave/ave-writer.c
++++ b/drivers/media/platform/apple/ave/ave-writer.c
+@@ -811,7 +811,7 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
+ 	ave_start_put64(cmd, l->f64_2c0, AVE_F64_NEG | ave_f64(1, 1));
+ 	ave_start_put64(cmd, l->f64_2c8, AVE_F64_NEG | ave_f64(1, 1));
+ 	if (cq && fw->kind == AVE_LAYOUT_6070) {
+-		min_qp = 0;
++		min_qp = depth == 10 ? -AVE_QP_BD_OFFSET_10 : 0;
+ 		max_qp = 51;
+ 	}
+ 	ave_start_put32(cmd, l->min_qp, min_qp);
+@@ -845,6 +845,8 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
+ 	ave_start_put32(cmd, l->codec_flags, hevc ? 0x2000002 : 2);
+ 	ave_start_put32(cmd, l->bit_depth, depth);
+ 	ave_start_put8(cmd, l->ref_compression, 1);
++	/* Select unpacked 16-bit-per-sample 10-bit input (P010) on 6070. */
++	ave_start_put8(cmd, l->pixel_packing, 1);
+ 	/* A reordered 6070 picture has two active references and needs both MEs. */
+ 	ave_start_put16(cmd, l->multi_me,
+ 			p->bframes && fw->kind == AVE_LAYOUT_6070 ? 1 : 0);
+@@ -862,7 +864,6 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
+ 		/* Explicit P/B types make the adaptive type selector unnecessary. */
+ 		ave_start_put8(cmd, l->h264_adapt_b,
+ 			       fw->kind == AVE_LAYOUT_6070 ? 0 : p->bframes);
+-		ave_start_put8(cmd, l->h264_pixel_packing, 1);
+ 		ave_start_put32(cmd, l->h264_transform_mode, p->high ? 2 : 0);
+ 		if (l->h264_skip_mode)
+ 			ave_put16(cmd, l->h264_skip_mode, AVE_AVC_RECON_SKIP_MODE);
+@@ -973,9 +974,9 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
+ 	ave_start_put32(cmd, l->hevc_profile_a, p->profile);
+ 	ave_start_put32(cmd, l->hevc_profile_b, p->profile);
+ 	if (fw->kind == AVE_LAYOUT_6070) {
+-		cmd[l->hevc_compat_a + 1] = 1;
++		cmd[l->hevc_compat_a + 1] = depth == 8;
+ 		cmd[l->hevc_compat_a + 2] = 1;
+-		cmd[l->hevc_compat_b + 1] = 1;
++		cmd[l->hevc_compat_b + 1] = depth == 8;
+ 		cmd[l->hevc_compat_b + 2] = 1;
+ 		cmd[l->hevc_8bit_a] = 1;
+ 		cmd[l->hevc_8bit_a + 2] = 1;
+@@ -1180,9 +1181,9 @@ int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
+ 			}
+ 		}
+ 		ave_put32(cmd, l->pic_size, 0xf68);
+-		if (p->bit_depth == 8) {
++		if (!p->bit_depth || p->bit_depth == 8 || p->bit_depth == 10) {
+ 			recon = ave_6070_recon_layout(p->width, p->height,
+-						      p->bit_depth);
++						      p->bit_depth ?: 8);
+ 			ave_write_recon_selection(cmd, &l->current_recon,
+ 						  &sess->ref_a[pic.current_ref], &recon);
+ 			ave_put64(cmd, l->current_colocated,
+diff --git a/drivers/media/platform/apple/ave/ave.h b/drivers/media/platform/apple/ave/ave.h
+index 331c86638..3c825fa5e 100644
+--- a/drivers/media/platform/apple/ave/ave.h
++++ b/drivers/media/platform/apple/ave/ave.h
+@@ -195,6 +195,13 @@ enum ave_opcode {
+  */
+ #define AVE_FW_TEXT_CRC_T8142_26B123 0x24eb4625
+ 
++/*
++ * The M1 Max (T6001) build of encoder firmware 6070.11.1, as the macOS 13.5
++ * stub preloads it: TEXT 0xec000, DATA 0x134000. The TEXT CRC with the
++ * TEXT->DATA link cell at 0x423c zeroed.
++ */
++#define AVE_FW_TEXT_CRC_T6001_6070 0x65d16c38
++
+ struct ave_ctx;
+ 
+ /* Register offsets for the shared 0x40 coprocessor architecture. */
+@@ -458,6 +465,9 @@ struct ave_frame_result {
+ #define AVE_6070_LOWRES_RESULTS 4
+ #define AVE_6070_AVC_ENTROPY_TILES 2
+ 
++/* H.265 QpBdOffsetY/C for 10-bit (6 * (10 - 8)). */
++#define AVE_QP_BD_OFFSET_10 12
++
+ /* Fixed 6070 host-interface allocations, independent of picture geometry. */
+ #define AVE_6070_CLIENT_MEM_BYTES SZ_1M
+ #define AVE_6070_CODED_HEADER_BYTES 0x23000
+diff --git a/drivers/media/platform/apple/ave/tests/run.py b/drivers/media/platform/apple/ave/tests/run.py
+index a51347bdd..4c9bea7be 100644
+--- a/drivers/media/platform/apple/ave/tests/run.py
++++ b/drivers/media/platform/apple/ave/tests/run.py
+@@ -56,7 +56,8 @@ def build(src, out, baseline):
+             code += m[0] + '\n'
+     # Later firmware builds; an older baseline does not define them.
+     for name in ('AVE_MCTF_BUFS', 'AVE_MCTF_IN_BUFS',
+-                 'AVE_MCTF_OUT_BUFS', 'AVE_MCTF_POOL_LENT', 'AVE_MCTF_POOL_READY'):
++                 'AVE_MCTF_OUT_BUFS', 'AVE_MCTF_POOL_LENT', 'AVE_MCTF_POOL_READY',
++                 'AVE_QP_BD_OFFSET_10'):
+         m = re.search(r'^#define ' + name + r'\s+[^\n]+', header, re.M)
+         if m:
+             code += m[0] + '\n'
+diff --git a/drivers/media/platform/apple/ave/tests/test.c b/drivers/media/platform/apple/ave/tests/test.c
+index 895a38c38..529cb601f 100644
+--- a/drivers/media/platform/apple/ave/tests/test.c
++++ b/drivers/media/platform/apple/ave/tests/test.c
+@@ -66,6 +66,16 @@ static void facts(void)
+ 	assert(!ave_layout_for_crc(0x2ce7359e));
+ 	assert(ave_layout_for_crc(0x69c54454) == &ave_layout_9003_78_0);
+ 	assert(ave_fw_check_build(&dev) == -EOPNOTSUPP);
++
++	/* The M1 Max image runs the M1 Pro's 6070.11.1 command layout. */
++	dev.text_crc = AVE_FW_TEXT_CRC_T6001_6070;
++	dev.layout = ave_layout_for_crc(dev.text_crc);
++	assert(dev.layout == &ave_layout_6070_11_1);
++	assert(ave_fw_check_build(&dev) == 0);
++	dev.text_crc = 0x460c7a7c;
++	dev.layout = ave_layout_for_crc(dev.text_crc);
++	assert(ave_fw_check_build(&dev) == 0);
++
+ 	dev.text_crc = 0x69c54454;
+ 	assert(ave_fw_check_build(&dev) == -EOPNOTSUPP);
+ 	dev.layout = ave_layout_for_crc(dev.text_crc);
+diff --git a/drivers/media/platform/apple/prores/apple-prores-desc.c b/drivers/media/platform/apple/prores/apple-prores-desc.c
+index f73923e58..69e3d8ed9 100644
+--- a/drivers/media/platform/apple/prores/apple-prores-desc.c
++++ b/drivers/media/platform/apple/prores/apple-prores-desc.c
+@@ -200,10 +200,11 @@ EXPORT_SYMBOL_IF_KUNIT(apr_dc_scale_reg);
+ #define D_FH_WIDTH		0x084
+ #define D_FH_HEIGHT		0x086
+ #define D_FH_FORMAT		0x088
+-#define D_FH_PRIMARIES		0x089
+-#define D_FH_TRANSFER		0x08a
+-#define D_FH_MATRIX		0x08b
+-#define D_FH_ALPHA		0x08c
++/* 0x089: aspect and frame rate, both unspecified (zero). */
++#define D_FH_PRIMARIES		0x08a
++#define D_FH_TRANSFER		0x08b
++#define D_FH_MATRIX		0x08c
++#define D_FH_ALPHA		0x08d
+ #define D_FH_FLAGS		0x08f
+ #define D_FH_BYTES		0x94
+ /* Rate control: coefficient budgets in bytes per macroblock, Q3 */
+diff --git a/drivers/media/platform/apple/prores/apple-prores-test.c b/drivers/media/platform/apple/prores/apple-prores-test.c
+index b2f1f22c7..952d074e0 100644
+--- a/drivers/media/platform/apple/prores/apple-prores-test.c
++++ b/drivers/media/platform/apple/prores/apple-prores-test.c
+@@ -85,7 +85,7 @@ static struct apr_frame apr_test_frame(void)
+ 		.luma_stride = 640, .chroma_stride = 640,
+ 		.luma = 0x10000100000ULL, .chroma = 0x10000200000ULL,
+ 		.output = 0x10000400000ULL, .output_size = SZ_1M,
+-		.primaries = 1, .transfer = 1, .matrix = 1,
++		.primaries = 1, .transfer = 16, .matrix = 9,
+ 	};
+ }
+ 
+@@ -113,8 +113,12 @@ static void apr_test_desc_422(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, get_unaligned_be16(d + 0x84), 320);
+ 	KUNIT_EXPECT_EQ(test, get_unaligned_be16(d + 0x86), 240);
+ 	KUNIT_EXPECT_EQ(test, d[0x88], 0x80);
+-	KUNIT_EXPECT_EQ(test, d[0x89], 1);
+-	KUNIT_EXPECT_EQ(test, d[0x8b], 1);
++	KUNIT_EXPECT_EQ(test, d[0x89], 0);
++	KUNIT_EXPECT_EQ(test, d[0x8a], f.primaries);
++	KUNIT_EXPECT_EQ(test, d[0x8b], f.transfer);
++	KUNIT_EXPECT_EQ(test, d[0x8c], f.matrix);
++	KUNIT_EXPECT_EQ(test, d[0x8d], 0);
++	KUNIT_EXPECT_EQ(test, d[0x8e], 0);
+ 	KUNIT_EXPECT_EQ(test, d[0x8f], 0x03);
+ 	/* 20 macroblocks per row: two 8-wide slices and one 4-wide. */
+ 	KUNIT_EXPECT_EQ(test, get_unaligned_be16(d + 0x78), 45);
+diff --git a/drivers/pmdomain/apple/pmp-report.c b/drivers/pmdomain/apple/pmp-report.c
+index 98f6f98a7..3e6d65c52 100644
+--- a/drivers/pmdomain/apple/pmp-report.c
++++ b/drivers/pmdomain/apple/pmp-report.c
+@@ -3491,6 +3491,8 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
+ 			goto err_free;
+ 		}
+ 		ent->no_ack = of_property_read_bool(node, "apple,no-ack");
++	} else {
++		ent->no_ack = of_property_read_bool(node, "apple,no-ack");
+ 	}
+ 	ent->sleep_release = of_property_read_bool(node, "apple,release-for-sleep");
+ 	if (of_property_present(node, "apple,dvfs")) {
+-- 
+2.56.1
+
+
+From 56535e4f079f5b6f90939c1b85f693c63917adc8 Mon Sep 17 00:00:00 2001
+From: avd-hevc444 <avd-hevc444@localhost>
+Date: Mon, 14 Dec 2026 14:52:16 -0600
+Subject: [PATCH 2/5] media: apple: avd: hevc: experimental 8-bit 4:4:4
+ decoding into NV24
+
+Behind the experimental_444 module parameter (default off, stock
+behaviour), accept HEVC SPS with chroma_format_idc 3 at 8 bits and
+decode into NV24 CAPTURE buffers: luma stride W, interleaved CbCr
+(Cb first) at full resolution with stride 2W, which the driver
+programs as 2 x the luma stride.
+
+The compressed reference area is laid out for 4:4:4 (CbCr data at
+2 bytes per pixel, CbCr metadata at 32 bytes per 16x16 tile), with
+conservative slack and guard regions. Chroma-dependent line buffers
+are allocated at 4x. Every frame is checked before submission: format,
+alignment of every programmed address, layout of the frame and of all
+references, and that the MV table lies inside the plane. A timeout or
+fatal status in this mode parks the decoder without a reset.
+
+Bit-exact against FFmpeg at 64x64 and 256x256 (I, P, B) on t6000.
+
+Not for upstream as is: experimental, gated, and V4L2 has no
+range-extension profile or fields.
+---
+ .../platform/apple/avd/avd-backend-queue.c    |  18 ++
+ drivers/media/platform/apple/avd/avd-drv.c    |  61 +++++
+ drivers/media/platform/apple/avd/avd-hevc.c   | 232 ++++++++++++++++--
+ drivers/media/platform/apple/avd/avd-pm.c     |  12 +
+ drivers/media/platform/apple/avd/avd-queue.c  |   3 +
+ drivers/media/platform/apple/avd/avd-v4l2.c   |  37 ++-
+ drivers/media/platform/apple/avd/avd.h        |  42 ++++
+ 7 files changed, 387 insertions(+), 18 deletions(-)
+
+diff --git a/drivers/media/platform/apple/avd/avd-backend-queue.c b/drivers/media/platform/apple/avd/avd-backend-queue.c
+index bec03920c..91d957b20 100644
+--- a/drivers/media/platform/apple/avd/avd-backend-queue.c
++++ b/drivers/media/platform/apple/avd/avd-backend-queue.c
+@@ -140,6 +140,21 @@ void avd_qfw_debug(struct avd_dev *avd, struct avd_frame *f, const char *where)
+ 	if (!avd_backend_is_qfw(avd))
+ 		return;
+ 	d = avd_qfw_desc(q, f->idx);
++	/*
++	 * EXPERIMENTAL (avd-hevc444): the same reads, at info level, when
++	 * exp444_debug is set (no dynamic debug needed). Only SRAM descriptor
++	 * words and the two mailbox status registers the driver already reads.
++	 */
++	if (avd_experimental_444 && avd_exp444_debug) {
++		dev_info(avd->dev,
++			 "exp444 queue %s: tag %#x slot %u host %u desc %u status %u ctag %#x rp %#x wp %#x mbox0 %#x mbox1 %#x\n",
++			 where, f->tag, f->idx, f->state, readl(d + D_STATE),
++			 readl(d + D_STATUS), readl(d + D_CTAG),
++			 readl(q->sram + AVDQ_INFO_RP), readl(q->sram + AVDQ_INFO_WP),
++			 readl(avd->mbox + AVD_REG_MBOX0_STATUS),
++			 readl(avd->mbox + AVD_REG_MBOX1_STATUS));
++		return;
++	}
+ 	dev_dbg(avd->dev,
+ 		"queue %s: tag %#x slot %u host %u desc %u status %u ctag %#x rp %#x wp %#x mbox0 %#x mbox1 %#x\n",
+ 		where, f->tag, f->idx, f->state, readl(d + D_STATE),
+@@ -450,6 +465,9 @@ static irqreturn_t avd_qfw_irq(struct avd_dev *avd)
+ 					     word, state, ctag);
+ 			continue;
+ 		}
++		if (avd_experimental_444 && (avd_exp444_debug || status))
++			dev_info(avd->dev, "exp444: completion tag %#x status %u (word %#x)\n",
++				 ctag, status, word);
+ 		if (status > 1) {
+ 			/* An I/O error is not proof of quiescence, even for one frame. */
+ 			avd_qfw_fail_all(avd);
+diff --git a/drivers/media/platform/apple/avd/avd-drv.c b/drivers/media/platform/apple/avd/avd-drv.c
+index 7dfe9a9da..685c1e17a 100644
+--- a/drivers/media/platform/apple/avd/avd-drv.c
++++ b/drivers/media/platform/apple/avd/avd-drv.c
+@@ -17,6 +17,9 @@
+ #include <linux/iommu.h>
+ #include <linux/reset.h>
+ #include <linux/delay.h>
++#include <linux/module.h>
++#include <linux/moduleparam.h>
++#include <linux/sizes.h>
+ 
+ #include <media/videobuf2-dma-contig.h>
+ #include <media/videobuf2-v4l2.h>
+@@ -42,12 +45,70 @@ static void calc_tile_meta(u32 w, u32 h, u32 bpb, u32 tile_dim,
+ 	*meta = ALIGN(meta_tile_w * meta_tile_h * meta_hdr_bytes, 16);
+ }
+ 
++/* EXPERIMENTAL (avd-hevc444) parameters; see avd.h. */
++bool avd_experimental_444;
++module_param_named(experimental_444, avd_experimental_444, bool, 0444);
++MODULE_PARM_DESC(experimental_444,
++		 "EXPERIMENTAL: allow HEVC 8-bit 4:4:4 into NV24 buffers (default 0 = stock behaviour)");
++
++unsigned int avd_exp444_uv_stride_mult = 2;
++module_param_named(exp444_uv_stride_mult, avd_exp444_uv_stride_mult, uint, 0444);
++MODULE_PARM_DESC(exp444_uv_stride_mult,
++		 "EXPERIMENTAL: 4:4:4 chroma stride programmed as N x luma stride, 1 or 2 (default 2 = NV24)");
++
++bool avd_exp444_debug;
++module_param_named(exp444_debug, avd_exp444_debug, bool, 0644);
++MODULE_PARM_DESC(exp444_debug,
++		 "EXPERIMENTAL: log 4:4:4 buffer layout, instruction words and queue state");
++
++bool avd_exp444_dry_run;
++module_param_named(exp444_dry_run, avd_exp444_dry_run, bool, 0644);
++MODULE_PARM_DESC(exp444_dry_run,
++		 "EXPERIMENTAL: build and log 4:4:4 programs but fail the frame instead of submitting it");
++
++/*
++ * EXPERIMENTAL (avd-hevc444): compressed reference area for 8-bit 4:4:4.
++ *
++ * Nothing documents what the decoder writes here for 4:4:4. The 4:2:0 and
++ * 4:2:2 layouts are a 32x32-tiled luma plane with 32 bytes of metadata per
++ * tile and an interleaved CbCr plane in 16x16 tiles with 8 bytes per tile,
++ * whose height follows the chroma format. Size every part for the most it
++ * could plausibly be:
++ *  - dimensions rounded up to whole 64x64 CTBs,
++ *  - CbCr at full resolution (2 bytes per pixel, 2*W*H),
++ *  - chroma metadata at 32 bytes per 16x16 tile (four times 4:2:0's rate),
++ *  - then a guard of 2*W*H + 64 KiB inside the same buffer, so that a part
++ *    larger than assumed only spills into the buffer's own guard.
++ * The four addresses keep the stock order: [Y][Y meta][CbCr][CbCr meta].
++ */
++static void fill_comp_444(struct avd_comp *comp, u32 width, u32 height)
++{
++	u32 w = ALIGN(width, 64), h = ALIGN(height, 64);
++	u32 y_meta, y, uv_meta, uv, guard;
++
++	calc_tile_meta(w, h, 8, 32, 32, &y, &y_meta);
++	calc_tile_meta(w, h, 16, 16, 32, &uv, &uv_meta);
++	guard = ALIGN(2 * w * h + SZ_64K, AVD_ALIGN);
++
++	comp->offsets[0] = y;
++	comp->offsets[1] = 0;
++	comp->offsets[2] = y + y_meta + uv;
++	comp->offsets[3] = y + y_meta;
++
++	comp->size = y_meta + y + uv_meta + uv + guard;
++}
++
+ void fill_comp(struct avd_comp *comp, enum avd_image_fmt image_fmt, u32 width,
+ 	       u32 height)
+ {
+ 	u32 y_meta, y, uv_meta, uv;
+ 	int bit_depth;
+ 
++	if (image_fmt == AVD_IMG_FMT_444_8BIT) {
++		fill_comp_444(comp, width, height);
++		return;
++	}
++
+ 	switch (image_fmt) {
+ 	case AVD_IMG_FMT_420_10BIT:
+ 	case AVD_IMG_FMT_422_10BIT:
+diff --git a/drivers/media/platform/apple/avd/avd-hevc.c b/drivers/media/platform/apple/avd/avd-hevc.c
+index c72e4371f..ffa364320 100644
+--- a/drivers/media/platform/apple/avd/avd-hevc.c
++++ b/drivers/media/platform/apple/avd/avd-hevc.c
+@@ -307,7 +307,7 @@ static void set_header(struct avd_ctx *ctx, struct avd_hevc_run *run)
+ 	const struct v4l2_ctrl_hevc_pps *pps = run->pps;
+ 	struct avd_dev *avd = ctx->dev;
+ 	struct avd_hevc_ctx *hevc_ctx = ctx->priv;
+-	u32 bytesperline;
++	u32 bytesperline, uv_bytesperline;
+ 	u32 width = sps->pic_width_in_luma_samples;
+ 	u32 height = sps->pic_height_in_luma_samples;
+ 	u32 dma_config = avd->variant->quirks & AVD_QUIRK_HEVC_V5_HEADER ?
+@@ -405,13 +405,25 @@ static void set_header(struct avd_ctx *ctx, struct avd_hevc_run *run)
+ 	pusha((u64)0, "packed_fmt_scratch", 0);
+ 
+ 	bytesperline = ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+-	if (avd->variant->quirks & AVD_QUIRK_LSR)
++	/*
++	 * EXPERIMENTAL (avd-hevc444): the luma and chroma strides are separate
++	 * words. For 4:2:0 and 4:2:2 they are equal because interleaved CbCr at
++	 * half horizontal resolution is as wide as luma; 4:4:4 interleaved CbCr
++	 * (NV24) is twice as wide. exp444_uv_stride_mult=1 keeps the stock value
++	 * in case the decoder doubles it itself for chroma_format_idc 3.
++	 */
++	uv_bytesperline = bytesperline;
++	if (ctx->image_fmt == AVD_IMG_FMT_444_8BIT)
++		uv_bytesperline = bytesperline * avd_exp444_uv_stride_mult;
++	if (avd->variant->quirks & AVD_QUIRK_LSR) {
+ 		bytesperline = bytesperline >> 4;
++		uv_bytesperline = uv_bytesperline >> 4;
++	}
+ 
+ 	pusha(run->base.y_out, "hdr_1b4_y_addr_lsb8", 0);
+ 	push(bytesperline, "hdr_1bc_width_align");
+ 	pusha(run->base.uv_out, "hdr_1b8_uv_addr_lsb8", 0);
+-	push(bytesperline, "hdr_1c0_width_align");
++	push(uv_bytesperline, "hdr_1c0_width_align");
+ 	push(0, "");
+ 	push(AVD_HDR_HEIGHT(height - 1) | AVD_HDR_WIDTH(width - 1),
+ 	     "hdr_54_height_width");
+@@ -1041,6 +1053,15 @@ static void avd_hevc_adjust_decoded_fmt(struct avd_ctx *ctx,
+ static enum avd_image_fmt
+ avd_hevc_sps_image_fmt(const struct v4l2_ctrl_hevc_sps *sps)
+ {
++	/*
++	 * EXPERIMENTAL (avd-hevc444): 8-bit 4:4:4 gets its own picture format
++	 * only with experimental_444=1. Without it the stock mapping below is
++	 * used (and avd_hevc_validate_sps() refuses 4:4:4).
++	 */
++	if (avd_experimental_444 && sps->chroma_format_idc == 3 &&
++	    sps->bit_depth_luma_minus8 == 0 && sps->bit_depth_chroma_minus8 == 0)
++		return AVD_IMG_FMT_444_8BIT;
++
+ 	/* avd_hevc_validate_sps() refuses 4:4:4 and depths other than 8/10. */
+ 	if (sps->bit_depth_luma_minus8 == 0) {
+ 		if (sps->chroma_format_idc == 2)
+@@ -1211,6 +1232,44 @@ avd_hevc_check_slices(const struct v4l2_ctrl_hevc_sps *sps,
+ }
+ EXPORT_SYMBOL_IF_KUNIT(avd_hevc_check_slices);
+ 
++/*
++ * EXPERIMENTAL (avd-hevc444): what the experiment accepts as 4:4:4. Only
++ * 8-bit, ChromaArrayType 3 (no separate colour planes, which would be
++ * ChromaArrayType 0 with three monochrome pictures), a chroma stride
++ * multiplier of 1 or 2, and pictures small enough for the guard areas.
++ * The V4L2 HEVC SPS/PPS controls carry no range extension fields at all
++ * (transform_skip_rotation, transform_skip_context, implicit/explicit RDPCM,
++ * extended_precision_processing, intra_smoothing_disabled,
++ * high_precision_offsets, persistent_rice_adaptation,
++ * cabac_bypass_alignment, cross_component_prediction, chroma QP offset
++ * lists, log2_max_transform_skip_block_size, log2_sao_offset_scale_*), so
++ * neither the client nor this driver can describe a stream that uses them:
++ * the experiment is only valid for streams that leave them all at 0.
++ */
++static int avd_hevc_exp444_validate_sps(struct avd_ctx *ctx,
++					const struct v4l2_ctrl_hevc_sps *sps)
++{
++	if (sps->bit_depth_luma_minus8 || sps->bit_depth_chroma_minus8) {
++		dev_err_ratelimited(ctx->dev->dev, "exp444: only 8-bit 4:4:4 is handled\n");
++		return -EINVAL;
++	}
++	if (sps->flags & V4L2_HEVC_SPS_FLAG_SEPARATE_COLOUR_PLANE) {
++		dev_err_ratelimited(ctx->dev->dev, "exp444: separate colour planes are not handled\n");
++		return -EINVAL;
++	}
++	if (avd_exp444_uv_stride_mult != 1 && avd_exp444_uv_stride_mult != 2) {
++		dev_err_ratelimited(ctx->dev->dev, "exp444: exp444_uv_stride_mult must be 1 or 2\n");
++		return -EINVAL;
++	}
++	if (sps->pic_width_in_luma_samples > AVD_EXP444_MAX_DIM ||
++	    sps->pic_height_in_luma_samples > AVD_EXP444_MAX_DIM) {
++		dev_err_ratelimited(ctx->dev->dev, "exp444: picture larger than %ux%u\n",
++				    AVD_EXP444_MAX_DIM, AVD_EXP444_MAX_DIM);
++		return -EINVAL;
++	}
++	return 0;
++}
++
+ VISIBLE_IF_KUNIT int
+ avd_hevc_validate_sps_fmt(struct avd_ctx *ctx,
+ 			  const struct v4l2_ctrl_hevc_sps *sps)
+@@ -1233,6 +1292,8 @@ avd_hevc_validate_sps_fmt(struct avd_ctx *ctx,
+ 	if (sps->chroma_format_idc == 2 && sps->bit_depth_luma_minus8 == 2)
+ 		/* 4:2:2 10 bit would need P210, which is not offered */
+ 		return -EINVAL;
++	if (sps->chroma_format_idc == 3 && avd_experimental_444)
++		return avd_hevc_exp444_validate_sps(ctx, sps);
+ 	if (sps->chroma_format_idc > 2)
+ 		/*
+ 		 * 4:4:4 has no capture format, and its frames are never
+@@ -1368,6 +1429,15 @@ static int avd_hevc_alloc_scratch(struct avd_ctx *ctx, struct avd_hevc_run *run)
+ 	struct avd_hevc_tile_info *tile_info = &run->tile_info;
+ 	int i, ret, w, bit_depth, max_col = 0, max_row = 0, cols, rows;
+ 	int log2_min_cb_size, max_cu_width;
++	/*
++	 * EXPERIMENTAL (avd-hevc444): these line/column buffers hold neighbour
++	 * samples and filter state for luma plus chroma. Their 4:2:0 sizes match
++	 * luma + 2 x half-width chroma (ip_above is exactly 2 x width samples).
++	 * 4:4:4 carries four times the chroma samples, so at most twice the
++	 * total; allocate four times. (Every allocation is also rounded up to
++	 * whole 16 KiB IOMMU pages.)
++	 */
++	size_t k = ctx->image_fmt == AVD_IMG_FMT_444_8BIT ? 4 : 1;
+ 	cols = pps->num_tile_columns_minus1 + 1;
+ 	rows = pps->num_tile_rows_minus1 + 1;
+ 
+@@ -1395,51 +1465,51 @@ static int avd_hevc_alloc_scratch(struct avd_ctx *ctx, struct avd_hevc_run *run)
+ 				  max_row;
+ 
+ 	ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.ip_above,
+-			    ((max_col * max_cu_width) / 4) * bit_depth);
++			    k * (((max_col * max_cu_width) / 4) * bit_depth));
+ 	if (ret)
+ 		return ret;
+ 
+ 	ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.mv_above_info,
+-			    ((max_col * max_cu_width) / 16) * 20);
++			    k * (((max_col * max_cu_width) / 16) * 20));
+ 	if (ret)
+ 		return ret;
+ 
+ 	ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.lf_above,
+-			    DIV_ROUND_UP(w, 16) * bit_depth * (10 + 6) +
+-				    (cols - 1) * 256);
++			    k * (DIV_ROUND_UP(w, 16) * bit_depth * (10 + 6) +
++				    (cols - 1) * 256));
+ 	if (ret)
+ 		return ret;
+ 
+ 	ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.lf_above_info,
+-			    DIV_ROUND_UP(w + 7, 16) * 36 + cols * 128);
++			    k * (DIV_ROUND_UP(w + 7, 16) * 36 + cols * 128));
+ 	if (ret)
+ 		return ret;
+ 
+ 	if (pps->flags & V4L2_HEVC_PPS_FLAG_TILES_ENABLED) {
+ 		ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.lf_left,
+-				    ((max_row * max_cu_width) / 4) * 36 +
+-					    144 /* why? */);
++				    k * (((max_row * max_cu_width) / 4) * 36 +
++					    144 /* why? */));
+ 		if (ret)
+ 			return ret;
+ 		ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.lf_left_info,
+-				    ((max_row * max_cu_width) / 4) * 9);
++				    k * (((max_row * max_cu_width) / 4) * 9));
+ 		if (ret)
+ 			return ret;
+ 
+ 		ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.az_above,
+-				    /* not sure if its cols or rows */
++				    k * (/* not sure if its cols or rows */
+ 				    DIV_ROUND_UP(w, 64) * 144 +
+-					    (cols - 1) * 128);
++					    (cols - 1) * 128));
+ 		if (ret)
+ 			return ret;
+ 
+ 		ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.sw_left,
+-				    ((max_row * max_cu_width) / 4) * 216);
++				    k * (((max_row * max_cu_width) / 4) * 216));
+ 		if (ret)
+ 			return ret;
+ 	} else {
+ 		ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.az_above,
+-				    DIV_ROUND_UP(w + 7, 16) * 4 * bit_depth);
++				    k * (DIV_ROUND_UP(w + 7, 16) * 4 * bit_depth));
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -1695,6 +1765,124 @@ static int avd_hevc_run_preamble(struct avd_ctx *ctx, struct avd_hevc_run *run)
+ 	return 0;
+ }
+ 
++/*
++ * EXPERIMENTAL (avd-hevc444): refuse to build a 4:4:4 frame unless every
++ * area the decoder could write lies inside the CAPTURE buffer, in the order
++ * described in avd.h, with the worst-case extents considered there. Also
++ * check that every reference buffer has the same layout, since references
++ * are read through their own compressed-area addresses.
++ */
++static bool avd_comp_same(const struct avd_comp *a, const struct avd_comp *b)
++{
++	return a->size == b->size && a->start_offset == b->start_offset &&
++	       !memcmp(a->offsets, b->offsets, sizeof(a->offsets));
++}
++
++static int avd_hevc_exp444_check_run(struct avd_ctx *ctx,
++				     struct avd_hevc_run *run)
++{
++	const struct v4l2_pix_format_mplane *pix = &ctx->decoded_fmt.fmt.pix_mp;
++	struct vb2_v4l2_buffer *dst_vb = run->base.bufs.dst;
++	struct avd_decoded_buffer *dst = vb2_to_avd_decoded_buf(&dst_vb->vb2_buf);
++	const struct v4l2_ctrl_hevc_sps *sps = run->sps;
++	u64 len = dst_vb->vb2_buf.planes[0].length;
++	u64 w = pix->width, h = pix->height;
++	u64 uv_off = run->base.uv_out - run->base.y_out;
++	u64 comp_off = run->base.comp_out - run->base.y_out;
++	u64 mv_off = run->addresses.mv_color - run->base.y_out;
++	u64 mv_len = mv_color_size(fmt_width(ctx), fmt_height(ctx));
++	struct avd_comp want = {};
++	const char *why = NULL;
++	int i;
++
++	fill_comp(&want, AVD_IMG_FMT_444_8BIT, pix->width, pix->height);
++	want.start_offset = ctx->comp.start_offset;
++
++	if (pix->pixelformat != V4L2_PIX_FMT_NV24)
++		why = "CAPTURE format is not NV24";
++	else if (pix->plane_fmt[0].bytesperline != w)
++		why = "unexpected luma stride";
++	else if (sps->pic_width_in_luma_samples > w ||
++		 sps->pic_height_in_luma_samples > h)
++		why = "picture larger than the CAPTURE format";
++	else if (uv_off != w * h)
++		why = "chroma not right after luma";
++	else if (uv_off + 4 * w * h > comp_off)
++		why = "worst-case chroma write reaches the compressed area";
++	else if (comp_off != ctx->comp.start_offset ||
++		 !avd_comp_same(&want, &ctx->comp))
++		why = "compressed area layout differs from the 4:4:4 layout";
++	else if (comp_off + ctx->comp.size > mv_off)
++		why = "compressed area overlaps the MV table";
++	else if (mv_off + mv_len > len)
++		why = "MV table past the end of the buffer";
++	else if (len < pix->plane_fmt[0].sizeimage)
++		why = "CAPTURE buffer smaller than the format";
++	else if (run->base.y_out % AVD_ALIGN || uv_off % AVD_ALIGN ||
++		 comp_off % AVD_ALIGN || mv_off % AVD_ALIGN)
++		/* LSR SoCs take these addresses as addr >> 8 */
++		why = "a plane address is not 256-byte aligned";
++	for (i = 0; !why && i < ARRAY_SIZE(ctx->comp.offsets); i++)
++		/* compressed-plane addresses are taken as addr >> 7 */
++		if ((comp_off + ctx->comp.offsets[i]) % 128)
++			why = "a compressed-plane address is not 128-byte aligned";
++
++	for (i = 0; !why && run->sl[0].slice_type != V4L2_HEVC_SLICE_TYPE_I &&
++		    i < run->decode->num_active_dpb_entries; i++) {
++		struct avd_decoded_buffer *ref =
++			avd_get_ref_buf(ctx, &dst->base.vb,
++					run->decode->dpb[i].timestamp);
++
++		if (!avd_comp_same(&ref->comp, &ctx->comp) ||
++		    ref->base.vb.vb2_buf.planes[0].length < len)
++			why = "a reference buffer has a different layout";
++	}
++
++	if (why) {
++		dev_err(ctx->dev->dev, "exp444: refusing frame: %s\n", why);
++		return -EINVAL;
++	}
++	return 0;
++}
++
++static void avd_hevc_exp444_dump(struct avd_ctx *ctx, struct avd_hevc_run *run)
++{
++	struct avd_hevc_ctx *hevc_ctx = ctx->priv;
++	struct avd_h264_bufs *b = &hevc_ctx->b->bufs;
++	const struct v4l2_pix_format_mplane *pix = &ctx->decoded_fmt.fmt.pix_mp;
++	struct avd_job *job = &ctx->job;
++	size_t i;
++
++	dev_info(ctx->dev->dev,
++		 "exp444: %ux%u slice_type %u cfi %u buf len %u sizeimage %u bpl %u uv_mult %u\n",
++		 run->sps->pic_width_in_luma_samples,
++		 run->sps->pic_height_in_luma_samples, run->sl[0].slice_type,
++		 run->sps->chroma_format_idc,
++		 run->base.bufs.dst->vb2_buf.planes[0].length,
++		 pix->plane_fmt[0].sizeimage, pix->plane_fmt[0].bytesperline,
++		 avd_exp444_uv_stride_mult);
++	dev_info(ctx->dev->dev,
++		 "exp444: y %pad uv %pad comp %pad (+%zu, size %u, offs %#x %#x %#x %#x) mv %pad\n",
++		 &run->base.y_out, &run->base.uv_out, &run->base.comp_out,
++		 ctx->comp.start_offset, ctx->comp.size, ctx->comp.offsets[0],
++		 ctx->comp.offsets[1], ctx->comp.offsets[2], ctx->comp.offsets[3],
++		 &run->addresses.mv_color);
++	dev_info(ctx->dev->dev,
++		 "exp444: scratch ip_above %pad/%zu lf_above %pad/%zu lf_above_info %pad/%zu az_above %pad/%zu mv_above_info %pad/%zu inst %pad/%zu\n",
++		 &b->ip_above.addr, b->ip_above.size, &b->lf_above.addr,
++		 b->lf_above.size, &b->lf_above_info.addr, b->lf_above_info.size,
++		 &b->az_above.addr, b->az_above.size, &b->mv_above_info.addr,
++		 b->mv_above_info.size, &b->inst.addr, b->inst.size);
++	for (i = 0; i <= job->num && i < job->max; i++) {
++		char prefix[32];
++
++		snprintf(prefix, sizeof(prefix), "exp444 seg%zu: ", i);
++		print_hex_dump(KERN_INFO, prefix, DUMP_PREFIX_OFFSET, 32, 4,
++			       job->segments[i].instructions,
++			       job->segments[i].num * sizeof(u32), false);
++	}
++}
++
+ static int avd_hevc_run(struct avd_ctx *ctx)
+ {
+ 	struct avd_hevc_ctx *hevc_ctx = ctx->priv;
+@@ -1737,6 +1925,12 @@ static int avd_hevc_run(struct avd_ctx *ctx)
+ 	if (ret)
+ 		goto complete;
+ 
++	if (ctx->image_fmt == AVD_IMG_FMT_444_8BIT) {
++		ret = avd_hevc_exp444_check_run(ctx, &run);
++		if (ret)
++			goto complete;
++	}
++
+ 	ret = avd_init_job(ctx, AVD_CODEC_HEVC,
+ 			   run.num_slices + run.num_entry_point_offsets + 1);
+ 	if (ret)
+@@ -1745,6 +1939,14 @@ static int avd_hevc_run(struct avd_ctx *ctx)
+ 	set_header(ctx, &run);
+ 	ret = stream_slices(ctx, &run);
+ 	avd_run_postamble(ctx, &run.base);
++	if (!ret && ctx->image_fmt == AVD_IMG_FMT_444_8BIT) {
++		if (avd_exp444_debug || avd_exp444_dry_run)
++			avd_hevc_exp444_dump(ctx, &run);
++		if (avd_exp444_dry_run) {
++			dev_info(ctx->dev->dev, "exp444: dry run, frame not submitted\n");
++			ret = -ECANCELED;
++		}
++	}
+ 	if (!ret) {
+ 		ctx->job_fifo = hevc_ctx->b->bufs.inst.addr;
+ 		ret = avd_submit_job(ctx);
+diff --git a/drivers/media/platform/apple/avd/avd-pm.c b/drivers/media/platform/apple/avd/avd-pm.c
+index 183e49d28..475784d61 100644
+--- a/drivers/media/platform/apple/avd/avd-pm.c
++++ b/drivers/media/platform/apple/avd/avd-pm.c
+@@ -586,6 +586,18 @@ int avd_pm_recover(struct avd_dev *avd)
+ 		dev_err(avd->dev, "recover: staying parked, no reset on this SoC\n");
+ 		return -EIO;
+ 	}
++	/*
++	 * EXPERIMENTAL (avd-hevc444): with experimental_444=1, never reset after
++	 * a timeout or fatal firmware status. Stay parked exactly like the
++	 * NO_RECOVERY_RESET SoCs: DMA stays blocked, the decoder is retired until
++	 * the module is unloaded, and the next power-up (a fresh module load)
++	 * boots it from a power-gated state. One experimental fault therefore
++	 * never turns into a live reset of a wedged engine.
++	 */
++	if (avd_experimental_444) {
++		dev_err(avd->dev, "exp444: recover: staying parked, no reset (experimental_444=1); unload the module\n");
++		return -EIO;
++	}
+ 	dev_warn(avd->dev, "recover: reset\n");
+ 	ret = reset_control_reset(avd->rstc);
+ 	if (ret) {
+diff --git a/drivers/media/platform/apple/avd/avd-queue.c b/drivers/media/platform/apple/avd/avd-queue.c
+index 19ac0c17b..12d35b175 100644
+--- a/drivers/media/platform/apple/avd/avd-queue.c
++++ b/drivers/media/platform/apple/avd/avd-queue.c
+@@ -233,6 +233,9 @@ static void avd_queue_worker(struct work_struct *work)
+ 		if (expired) {
+ 			struct avd_frame *t = &avd->frames[i];
+ 
++			if (avd_experimental_444)
++				dev_err(avd->dev, "exp444: TIMEOUT (image_fmt %d), parking without reset\n",
++					t->ctx ? t->ctx->image_fmt : -1);
+ 			dev_err(avd->dev, "frame tag %#x timed out (%p4cc, state %d, %u in flight, %s)\n",
+ 				t->tag, t->ctx ? &t->ctx->coded_fmt_desc->fourcc : &(u32){0},
+ 				t->state, avd->inflight, avd->backend->name);
+diff --git a/drivers/media/platform/apple/avd/avd-v4l2.c b/drivers/media/platform/apple/avd/avd-v4l2.c
+index 17205b5e1..16cef201a 100644
+--- a/drivers/media/platform/apple/avd/avd-v4l2.c
++++ b/drivers/media/platform/apple/avd/avd-v4l2.c
+@@ -21,6 +21,16 @@
+ #include "avd.h"
+ #include "avd-inst.h"
+ 
++/*
++ * EXPERIMENTAL (avd-hevc444): the 4:4:4 table entry exists only with
++ * experimental_444=1; otherwise every lookup skips it, so enumeration,
++ * TRY/S_FMT and the run checks see exactly the stock table.
++ */
++static bool avd_decoded_fmt_enabled(const struct avd_decoded_fmt_desc *d)
++{
++	return d->image_fmt != AVD_IMG_FMT_444_8BIT || avd_experimental_444;
++}
++
+ static bool avd_image_fmt_match(enum avd_image_fmt fmt1,
+ 				enum avd_image_fmt fmt2)
+ {
+@@ -56,7 +66,8 @@ static bool avd_image_fmt_fits_capture(struct avd_ctx *ctx,
+ 	unsigned int i;
+ 
+ 	for (i = 0; i < desc->num_decoded_fmts; i++)
+-		if (desc->decoded_fmts[i].image_fmt == image_fmt &&
++		if (avd_decoded_fmt_enabled(&desc->decoded_fmts[i]) &&
++		    desc->decoded_fmts[i].image_fmt == image_fmt &&
+ 		    desc->decoded_fmts[i].fourcc == pix->pixelformat)
+ 			fourcc_ok = true;
+ 	if (!fourcc_ok)
+@@ -113,6 +124,8 @@ static u32 avd_enum_decoded_fmt(struct avd_ctx *ctx, int index,
+ 		return 0;
+ 
+ 	for (i = 0; i < desc->num_decoded_fmts; i++) {
++		if (!avd_decoded_fmt_enabled(&desc->decoded_fmts[i]))
++			continue;
+ 		if (!avd_image_fmt_match(desc->decoded_fmts[i].image_fmt,
+ 					 image_fmt))
+ 			continue;
+@@ -131,7 +144,8 @@ static bool avd_is_valid_fmt(struct avd_ctx *ctx, u32 fourcc,
+ 	unsigned int i;
+ 
+ 	for (i = 0; i < desc->num_decoded_fmts; i++) {
+-		if (avd_image_fmt_match(desc->decoded_fmts[i].image_fmt,
++		if (avd_decoded_fmt_enabled(&desc->decoded_fmts[i]) &&
++		    avd_image_fmt_match(desc->decoded_fmts[i].image_fmt,
+ 					image_fmt) &&
+ 		    desc->decoded_fmts[i].fourcc == fourcc)
+ 			return true;
+@@ -153,8 +167,20 @@ static void avd_fill_decoded_pixfmt(struct avd_ctx *ctx,
+ 			    pix_mp->height);
+ 
+ 	comp->start_offset = pix_mp->plane_fmt[0].sizeimage;
++	/*
++	 * EXPERIMENTAL (avd-hevc444): what the decoder writes at the chroma
++	 * address for 4:4:4 is unknown. Keep the compressed area clear of the
++	 * worst case considered (see avd_exp444_linear_extent()).
++	 */
++	if (ctx->image_fmt == AVD_IMG_FMT_444_8BIT &&
++	    pix_mp->pixelformat == V4L2_PIX_FMT_NV24)
++		comp->start_offset =
++			ALIGN(max_t(size_t, comp->start_offset,
++				    avd_exp444_linear_extent(pix_mp->width,
++							     pix_mp->height)),
++			      AVD_ALIGN);
+ 	fill_comp(comp, ctx->image_fmt, pix_mp->width, pix_mp->height);
+-	pix_mp->plane_fmt[0].sizeimage += comp->size;
++	pix_mp->plane_fmt[0].sizeimage = comp->start_offset + comp->size;
+ 	if (ctx->coded_fmt_desc->ops->adjust_decoded_fmt)
+ 		ctx->coded_fmt_desc->ops->adjust_decoded_fmt(ctx, pix_mp);
+ }
+@@ -305,6 +331,11 @@ static const struct avd_decoded_fmt_desc avd_hevc_decoded_fmts[] = {
+ 		.fourcc = V4L2_PIX_FMT_P010,
+ 		.image_fmt = AVD_IMG_FMT_422_10BIT,
+ 	},
++	{
++		/* EXPERIMENTAL (avd-hevc444): only with experimental_444=1 */
++		.fourcc = V4L2_PIX_FMT_NV24,
++		.image_fmt = AVD_IMG_FMT_444_8BIT,
++	},
+ };
+ 
+ static const struct avd_ctrl_desc avd_h264_ctrl_descs[] = {
+diff --git a/drivers/media/platform/apple/avd/avd.h b/drivers/media/platform/apple/avd/avd.h
+index 6bd4b9e6d..fb13d2f8a 100644
+--- a/drivers/media/platform/apple/avd/avd.h
++++ b/drivers/media/platform/apple/avd/avd.h
+@@ -197,8 +197,50 @@ enum avd_image_fmt {
+ 	AVD_IMG_FMT_420_10BIT,
+ 	AVD_IMG_FMT_422_8BIT,
+ 	AVD_IMG_FMT_422_10BIT,
++	/*
++	 * EXPERIMENTAL (avd-hevc444): HEVC 8-bit 4:4:4, only reachable with the
++	 * experimental_444 module parameter. Appended so the values above are
++	 * unchanged.
++	 */
++	AVD_IMG_FMT_444_8BIT,
+ };
+ 
++/*
++ * EXPERIMENTAL (avd-hevc444) module parameters, defined in avd-drv.c. With
++ * experimental_444=0 (the default) none of the 4:4:4 code paths are reachable
++ * and the driver behaves exactly like the unmodified one.
++ */
++extern bool avd_experimental_444;
++extern unsigned int avd_exp444_uv_stride_mult;
++extern bool avd_exp444_debug;
++extern bool avd_exp444_dry_run;
++
++/*
++ * Largest 4:4:4 picture the experiment accepts. 2048x2048 4:4:4 has fewer
++ * samples (12.6M) than a 4096x2160 4:2:0 picture (13.3M), so the fixed
++ * 12 MiB VP->PP instruction FIFO and the per-row scratch stay within what
++ * stock 4:2:0 decoding already exercises; it also bounds the guard areas.
++ */
++#define AVD_EXP444_MAX_DIM	2048
++
++/*
++ * Conservative CAPTURE layout for the experimental 4:4:4 format, relative to
++ * the start of the (single) CAPTURE plane:
++ *
++ *   0                      linear Y, W*H                (NV24 plane 0)
++ *   W*H                    linear CbCr, 2W*H            (NV24 chroma)
++ *   3*W*H                  linear slack, 2W*H: absorbs a chroma write that
++ *                          uses twice the programmed stride or planar Cb/Cr
++ *                          with a 2W stride (4W*H from the chroma address)
++ *   comp start (256 alig.) compressed reference area, see fill_comp(), which
++ *                          ends in its own guard
++ *   tail                   HEVC co-located MV table (avd_hevc_adjust_decoded_fmt)
++ */
++static inline size_t avd_exp444_linear_extent(u32 width, u32 height)
++{
++	return (size_t)width * height * 5;
++}
++
+ struct avd_decoded_fmt_desc {
+ 	u32 fourcc;
+ 	enum avd_image_fmt image_fmt;
+-- 
+2.56.1
+
+
+From 6c59baac7534139aab242f0e39cfb4757636dea2 Mon Sep 17 00:00:00 2001
+From: avd-hevc444 <avd-hevc444@localhost>
+Date: Mon, 14 Dec 2026 14:52:16 -0600
+Subject: [PATCH 3/5] media: apple: avd: hevc: exp444 production layout, FIFO
+ probe and limits
+
+Size the 4:4:4 CAPTURE layout from the writes measured on hardware.
+The linear slack becomes the chroma rows of a partial bottom CTB row
+plus 16 KiB, instead of 2WH. The compressed guard becomes one CTB row
+at 3 bytes per pixel. exp444_layout=0 keeps the conservative layout.
+
+In experimental mode, also:
+- allocate 4 MiB behind each VP->PP FIFO;
+- optionally probe the FIFO and line-buffer high-water marks after
+  every frame (exp444_probe), reporting any overrun;
+- make the 4:4:4 picture cap a runtime parameter (exp444_max_dim,
+  default 2048, at most 4096);
+- refuse HEVC frames above exp_max_frame_bytes (default 4 MiB).
+
+The last limit follows an observation on the stock driver. An 11.35 MiB
+4K 4:2:0 frame faulted in the DART exactly 12 MiB past a 16 MiB-aligned
+base, then timed out. That is consistent with the fixed 12 MiB FIFO
+overflowing, so FIFO use grows with the coded size of a frame and a
+picture-size cap alone does not bound it.
+---
+ drivers/media/platform/apple/avd/avd-drv.c  |  50 ++++++--
+ drivers/media/platform/apple/avd/avd-hevc.c | 130 ++++++++++++++++++--
+ drivers/media/platform/apple/avd/avd.h      |  51 ++++++--
+ 3 files changed, 203 insertions(+), 28 deletions(-)
+
+diff --git a/drivers/media/platform/apple/avd/avd-drv.c b/drivers/media/platform/apple/avd/avd-drv.c
+index 685c1e17a..53d58b11a 100644
+--- a/drivers/media/platform/apple/avd/avd-drv.c
++++ b/drivers/media/platform/apple/avd/avd-drv.c
+@@ -66,19 +66,44 @@ module_param_named(exp444_dry_run, avd_exp444_dry_run, bool, 0644);
+ MODULE_PARM_DESC(exp444_dry_run,
+ 		 "EXPERIMENTAL: build and log 4:4:4 programs but fail the frame instead of submitting it");
+ 
++unsigned int avd_exp444_layout = AVD_EXP444_LAYOUT_PRODUCTION;
++module_param_named(exp444_layout, avd_exp444_layout, uint, 0444);
++MODULE_PARM_DESC(exp444_layout,
++		 "EXPERIMENTAL: 4:4:4 CAPTURE layout, 0 = worst-case margins (patch 0001), 1 = production sizes measured on hardware (default)");
++
++unsigned int avd_exp444_max_dim = AVD_EXP444_DEFAULT_MAX_DIM;
++module_param_named(exp444_max_dim, avd_exp444_max_dim, uint, 0644);
++MODULE_PARM_DESC(exp444_max_dim,
++		 "EXPERIMENTAL: largest 4:4:4 picture width and height (default 2048, at most 4096); checked for every SPS and frame");
++
++bool avd_exp444_probe;
++module_param_named(exp444_probe, avd_exp444_probe, bool, 0644);
++MODULE_PARM_DESC(exp444_probe,
++		 "EXPERIMENTAL: after each HEVC frame, log how far the decoder wrote into its scratch buffers and VP->PP FIFO (read-only scan, slow)");
++
++unsigned int avd_exp_max_frame_bytes = SZ_4M;
++module_param_named(exp_max_frame_bytes, avd_exp_max_frame_bytes, uint, 0644);
++MODULE_PARM_DESC(exp_max_frame_bytes,
++		 "EXPERIMENTAL: with experimental_444=1, refuse HEVC frames with more coded bytes than this (default 4 MiB, 0 = no limit); bounds VP->PP FIFO use");
++
+ /*
+  * EXPERIMENTAL (avd-hevc444): compressed reference area for 8-bit 4:4:4.
+  *
+- * Nothing documents what the decoder writes here for 4:4:4. The 4:2:0 and
+- * 4:2:2 layouts are a 32x32-tiled luma plane with 32 bytes of metadata per
+- * tile and an interleaved CbCr plane in 16x16 tiles with 8 bytes per tile,
+- * whose height follows the chroma format. Size every part for the most it
+- * could plausibly be:
+- *  - dimensions rounded up to whole 64x64 CTBs,
+- *  - CbCr at full resolution (2 bytes per pixel, 2*W*H),
+- *  - chroma metadata at 32 bytes per 16x16 tile (four times 4:2:0's rate),
+- *  - then a guard of 2*W*H + 64 KiB inside the same buffer, so that a part
+- *    larger than assumed only spills into the buffer's own guard.
++ * The 4:2:0 and 4:2:2 layouts are a 32x32-tiled luma plane with 32 bytes
++ * of metadata per tile and an interleaved CbCr plane in 16x16 tiles with 8
++ * bytes per tile, whose height follows the chroma format. For 4:4:4 every
++ * part is sized over whole 64x64 CTBs:
++ *  - CbCr at full resolution, 2 bytes per pixel (2*W*H). Measured on
++ *    hardware: the decoder addresses up to 99.7% of this, so it is the
++ *    natural size, not margin.
++ *  - chroma metadata at 32 bytes per 16x16 tile. Measured: the decoder
++ *    writes 8 bytes per tile (the 4:2:0 rate over the full-resolution tile
++ *    count); the 4x margin stays because only power-of-two tile grids were
++ *    measured and the metadata pitch rounds to powers of two.
++ *  - then a guard inside the same buffer, so that a part larger than
++ *    assumed only spills into the buffer's own guard: 2*W*H + 64 KiB with
++ *    exp444_layout=0, one 64-row CTB row of 3 B/px (at least 64 KiB) with
++ *    exp444_layout=1. Nothing was ever written there on hardware.
+  * The four addresses keep the stock order: [Y][Y meta][CbCr][CbCr meta].
+  */
+ static void fill_comp_444(struct avd_comp *comp, u32 width, u32 height)
+@@ -88,7 +113,10 @@ static void fill_comp_444(struct avd_comp *comp, u32 width, u32 height)
+ 
+ 	calc_tile_meta(w, h, 8, 32, 32, &y, &y_meta);
+ 	calc_tile_meta(w, h, 16, 16, 32, &uv, &uv_meta);
+-	guard = ALIGN(2 * w * h + SZ_64K, AVD_ALIGN);
++	if (avd_exp444_layout == AVD_EXP444_LAYOUT_CONSERVATIVE)
++		guard = ALIGN(2 * w * h + SZ_64K, AVD_ALIGN);
++	else
++		guard = ALIGN(max_t(u32, 3 * w * 64, SZ_64K), AVD_ALIGN);
+ 
+ 	comp->offsets[0] = y;
+ 	comp->offsets[1] = 0;
+diff --git a/drivers/media/platform/apple/avd/avd-hevc.c b/drivers/media/platform/apple/avd/avd-hevc.c
+index ffa364320..39d0f303d 100644
+--- a/drivers/media/platform/apple/avd/avd-hevc.c
++++ b/drivers/media/platform/apple/avd/avd-hevc.c
+@@ -109,6 +109,8 @@ struct avd_hevc_ctx {
+ 	struct avd_hevc_bank *b;
+ 
+ 	int submit_num;
++	/* EXPERIMENTAL (avd-hevc444): exp444_probe high-water marks */
++	size_t probe_max[10];
+ };
+ 
+ static void stream_refs(struct avd_ctx *ctx, struct avd_hevc_run *run)
+@@ -1261,10 +1263,18 @@ static int avd_hevc_exp444_validate_sps(struct avd_ctx *ctx,
+ 		dev_err_ratelimited(ctx->dev->dev, "exp444: exp444_uv_stride_mult must be 1 or 2\n");
+ 		return -EINVAL;
+ 	}
+-	if (sps->pic_width_in_luma_samples > AVD_EXP444_MAX_DIM ||
+-	    sps->pic_height_in_luma_samples > AVD_EXP444_MAX_DIM) {
+-		dev_err_ratelimited(ctx->dev->dev, "exp444: picture larger than %ux%u\n",
+-				    AVD_EXP444_MAX_DIM, AVD_EXP444_MAX_DIM);
++	if (sps->pic_width_in_luma_samples > avd_exp444_max_picture_dim() ||
++	    sps->pic_height_in_luma_samples > avd_exp444_max_picture_dim()) {
++		dev_err_ratelimited(ctx->dev->dev, "exp444: picture %ux%u larger than %ux%u (exp444_max_dim)\n",
++				    sps->pic_width_in_luma_samples,
++				    sps->pic_height_in_luma_samples,
++				    avd_exp444_max_picture_dim(),
++				    avd_exp444_max_picture_dim());
++		return -EINVAL;
++	}
++	if (avd_exp444_layout != AVD_EXP444_LAYOUT_CONSERVATIVE &&
++	    avd_exp444_layout != AVD_EXP444_LAYOUT_PRODUCTION) {
++		dev_err_ratelimited(ctx->dev->dev, "exp444: exp444_layout must be 0 or 1\n");
+ 		return -EINVAL;
+ 	}
+ 	return 0;
+@@ -1320,7 +1330,16 @@ static int avd_hevc_alloc_bufs(struct avd_ctx *ctx, struct avd_hevc_bank *bank)
+ 	struct avd_dev *avd = ctx->dev;
+ 	int ret;
+ 
+-	ret = avd_buf_alloc(avd, &bank->bufs.inst, fifo_size());
++	/*
++	 * EXPERIMENTAL (avd-hevc444): the VP writes the PP instructions of a
++	 * picture linearly from this address; its size is not programmed
++	 * anywhere. With experimental_444=1, follow the FIFO with a guard of our
++	 * own so that a 4:4:4 picture needing more than stock 4:2:0 ever did
++	 * spills into memory of this buffer; exp444_probe reports any write past
++	 * fifo_size() as an overrun.
++	 */
++	ret = avd_buf_alloc(avd, &bank->bufs.inst, fifo_size() +
++			    (avd_experimental_444 ? AVD_EXP444_FIFO_GUARD : 0));
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1405,6 +1424,81 @@ static int avd_hevc_pick_bank(struct avd_ctx *ctx, struct avd_decoded_buffer *ds
+ 	return -EBUSY;
+ }
+ 
++/*
++ * EXPERIMENTAL (avd-hevc444): exp444_probe. Offset one past the last
++ * non-zero byte of @buf: dma_alloc_coherent() returns zeroed memory, so this
++ * is a lower bound of how far the decoder wrote (it cannot see zeros it
++ * wrote). Scans from the end, one page at a time. CPU reads only.
++ */
++static size_t avd_exp444_high_water(const struct avd_buf *buf)
++{
++	size_t end = buf->size, chunk;
++	const u8 *p = buf->cpu;
++
++	if (!p)
++		return 0;
++	while (end) {
++		const u8 *nz;
++
++		chunk = end % SZ_4K ?: SZ_4K;
++		nz = memchr_inv(p + end - chunk, 0, chunk);
++		if (nz) {
++			const u8 *q = p + end - 1;
++
++			while (q > nz && !*q)
++				q--;
++			return q - p + 1;
++		}
++		end -= chunk;
++	}
++	return 0;
++}
++
++static void avd_exp444_probe_bank(struct avd_ctx *ctx, struct avd_hevc_bank *bank,
++				  u32 coded)
++{
++	struct avd_hevc_ctx *hevc_ctx = ctx->priv;
++	const struct avd_h264_bufs *b = &bank->bufs;
++	const struct {
++		const char *name;
++		const struct avd_buf *buf;
++	} bufs[] = {
++		{ "ip_above", &b->ip_above },
++		{ "mv_above_info", &b->mv_above_info },
++		{ "lf_above", &b->lf_above },
++		{ "lf_above_info", &b->lf_above_info },
++		{ "lf_left", &b->lf_left },
++		{ "lf_left_info", &b->lf_left_info },
++		{ "az_above", &b->az_above },
++		{ "sw_left", &b->sw_left },
++		{ "inst_fifo", &b->inst },
++	};
++	unsigned int k = ctx->image_fmt == AVD_IMG_FMT_444_8BIT ? 4 : 1;
++	size_t i;
++
++	BUILD_BUG_ON(ARRAY_SIZE(bufs) > ARRAY_SIZE(hevc_ctx->probe_max));
++	for (i = 0; i < ARRAY_SIZE(bufs); i++) {
++		const struct avd_buf *buf = bufs[i].buf;
++		bool fifo = buf == &b->inst;
++		size_t hw;
++
++		if (!buf->cpu)
++			continue;
++		hw = avd_exp444_high_water(buf);
++		if (fifo && hw > fifo_size())
++			dev_err(ctx->dev->dev,
++				"exp444 probe: OVERRUN: VP->PP FIFO written to %zu, past its %u bytes (guard %u), coded %u\n",
++				hw, fifo_size(), AVD_EXP444_FIFO_GUARD, coded);
++		if (hw <= hevc_ctx->probe_max[i])
++			continue;
++		hevc_ctx->probe_max[i] = hw;
++		dev_info(ctx->dev->dev,
++			 "exp444 probe: fmt %d %ux%u %s high-water %zu of %zu allocated (stock size %zu) coded %u\n",
++			 ctx->image_fmt, fmt_width(ctx), fmt_height(ctx), bufs[i].name,
++			 hw, buf->size, fifo ? (size_t)fifo_size() : buf->size / k, coded);
++	}
++}
++
+ static void avd_hevc_done(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
+ 			  struct vb2_v4l2_buffer *dst_buf,
+ 			  enum vb2_buffer_state result)
+@@ -1415,6 +1509,11 @@ static void avd_hevc_done(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
+ 	if (!dst_buf || !hevc_ctx)
+ 		return;
+ 	buf = vb2_to_avd_decoded_buf(&dst_buf->vb2_buf);
++	if (avd_experimental_444 && avd_exp444_probe &&
++	    result == VB2_BUF_STATE_DONE && buf->bank &&
++	    buf->bank <= hevc_ctx->nbanks)
++		avd_exp444_probe_bank(ctx, &hevc_ctx->bank[buf->bank - 1],
++				      src_buf ? vb2_get_plane_payload(&src_buf->vb2_buf, 0) : 0);
+ 	if (buf->bank && buf->bank <= hevc_ctx->nbanks)
+ 		hevc_ctx->bank[buf->bank - 1].busy = false;
+ 	buf->bank = 0;
+@@ -1807,8 +1906,8 @@ static int avd_hevc_exp444_check_run(struct avd_ctx *ctx,
+ 		why = "picture larger than the CAPTURE format";
+ 	else if (uv_off != w * h)
+ 		why = "chroma not right after luma";
+-	else if (uv_off + 4 * w * h > comp_off)
+-		why = "worst-case chroma write reaches the compressed area";
++	else if (avd_exp444_linear_extent(w, h) > comp_off)
++		why = "linear area and slack reach the compressed area";
+ 	else if (comp_off != ctx->comp.start_offset ||
+ 		 !avd_comp_same(&want, &ctx->comp))
+ 		why = "compressed area layout differs from the 4:4:4 layout";
+@@ -1904,6 +2003,23 @@ static int avd_hevc_run(struct avd_ctx *ctx)
+ 		goto complete;
+ 
+ 	payload = vb2_get_plane_payload(&run.base.bufs.src->vb2_buf, 0);
++	/*
++	 * EXPERIMENTAL (avd-hevc444): on the stock module an 11.35 MiB 4K 4:2:0
++	 * intra frame made the decoder fault on IOVAs starting exactly 12 MiB
++	 * past a 16 MiB-aligned base (DART "no PTE"), then time out
++	 * (logs/stock420-v2-20261214): consistent with the fixed 12 MiB VP->PP
++	 * FIFO overflowing. FIFO use therefore grows with the coded size of a
++	 * frame, not only with its CTB count. Until the probe has measured the
++	 * ratio, refuse frames above exp_max_frame_bytes in experimental mode.
++	 */
++	if (avd_experimental_444 && avd_exp_max_frame_bytes &&
++	    payload > avd_exp_max_frame_bytes) {
++		dev_err_ratelimited(ctx->dev->dev,
++				    "exp444: refusing frame: %u coded bytes > exp_max_frame_bytes %u (VP->PP FIFO bound)\n",
++				    payload, avd_exp_max_frame_bytes);
++		ret = -EINVAL;
++		goto complete;
++	}
+ 	avd_hevc_normalize_slices(&run, payload);
+ 	ret = avd_hevc_check_slices(run.sps, run.pps, run.decode, run.sl,
+ 				    run.num_slices, run.entry_point_offsets,
+diff --git a/drivers/media/platform/apple/avd/avd.h b/drivers/media/platform/apple/avd/avd.h
+index fb13d2f8a..9659e9047 100644
+--- a/drivers/media/platform/apple/avd/avd.h
++++ b/drivers/media/platform/apple/avd/avd.h
+@@ -18,6 +18,8 @@
+ #include <linux/firmware.h>
+ #include <linux/iommu.h>
+ #include <linux/spinlock.h>
++#include <linux/sizes.h>
++#include <linux/minmax.h>
+ 
+ #include "avd-pm.h"
+ #include <linux/workqueue.h>
+@@ -214,31 +216,60 @@ extern bool avd_experimental_444;
+ extern unsigned int avd_exp444_uv_stride_mult;
+ extern bool avd_exp444_debug;
+ extern bool avd_exp444_dry_run;
++extern unsigned int avd_exp444_layout;
++extern unsigned int avd_exp444_max_dim;
++extern bool avd_exp444_probe;
++extern unsigned int avd_exp_max_frame_bytes;
+ 
+ /*
+- * Largest 4:4:4 picture the experiment accepts. 2048x2048 4:4:4 has fewer
+- * samples (12.6M) than a 4096x2160 4:2:0 picture (13.3M), so the fixed
+- * 12 MiB VP->PP instruction FIFO and the per-row scratch stay within what
+- * stock 4:2:0 decoding already exercises; it also bounds the guard areas.
++ * Largest 4:4:4 picture the experiment accepts, per dimension: the
++ * exp444_max_dim parameter (default 2048), clamped to the hard limit below.
++ * 2048x2048 4:4:4 has fewer samples (12.6M) than a 4096x2160 4:2:0 picture
++ * (13.3M), so the fixed 12 MiB VP->PP instruction FIFO and the per-row
++ * scratch stay within what stock 4:2:0 decoding already exercises. Larger
++ * pictures are only allowed once exp444_probe has measured the FIFO use (see
++ * dma-safety-review.md section 10); the FIFO then also has a guard area
++ * (AVD_EXP444_FIFO_GUARD).
+  */
+-#define AVD_EXP444_MAX_DIM	2048
++#define AVD_EXP444_DEFAULT_MAX_DIM	2048
++#define AVD_EXP444_HARD_MAX_DIM		4096
++#define AVD_EXP444_FIFO_GUARD		(4 * 1024 * 1024)
++
++/* exp444_layout: 0 = patch 0001 (worst-case margins), 1 = production */
++#define AVD_EXP444_LAYOUT_CONSERVATIVE	0
++#define AVD_EXP444_LAYOUT_PRODUCTION	1
++
++static inline u32 avd_exp444_max_picture_dim(void)
++{
++	return clamp_t(u32, avd_exp444_max_dim, 64, AVD_EXP444_HARD_MAX_DIM);
++}
+ 
+ /*
+- * Conservative CAPTURE layout for the experimental 4:4:4 format, relative to
+- * the start of the (single) CAPTURE plane:
++ * CAPTURE layout for the experimental 4:4:4 format, relative to the start of
++ * the (single) CAPTURE plane:
+  *
+  *   0                      linear Y, W*H                (NV24 plane 0)
+  *   W*H                    linear CbCr, 2W*H            (NV24 chroma)
+- *   3*W*H                  linear slack, 2W*H: absorbs a chroma write that
++ *   3*W*H                  linear slack:
++ *                          exp444_layout=0: 2W*H, absorbs a chroma write that
+  *                          uses twice the programmed stride or planar Cb/Cr
+- *                          with a 2W stride (4W*H from the chroma address)
++ *                          with a 2W stride (4W*H from the chroma address);
++ *                          exp444_layout=1: the chroma rows of a partly
++ *                          covered last CTB row plus one 16 KiB page. On
++ *                          hardware nothing was ever written here (NV24 at
++ *                          stride 2W is exact), see dma-safety-review.md.
+  *   comp start (256 alig.) compressed reference area, see fill_comp(), which
+  *                          ends in its own guard
+  *   tail                   HEVC co-located MV table (avd_hevc_adjust_decoded_fmt)
+  */
+ static inline size_t avd_exp444_linear_extent(u32 width, u32 height)
+ {
+-	return (size_t)width * height * 5;
++	size_t pad_rows = ALIGN(height, 64) - height;
++
++	if (avd_exp444_layout == AVD_EXP444_LAYOUT_CONSERVATIVE)
++		return (size_t)width * height * 5;
++	return (size_t)width * height * 3 +
++	       ALIGN(2 * (size_t)width * pad_rows + SZ_16K, 256);
+ }
+ 
+ struct avd_decoded_fmt_desc {
+-- 
+2.56.1
+
+
+From 9cec3b88abba8852721d73cd8e103ad75edcffd3 Mon Sep 17 00:00:00 2001
+From: Aurora unified build <aurora-unified@localhost>
+Date: Mon, 14 Dec 2026 16:06:01 -0600
+Subject: [PATCH 4/5] Enable HEVC 444 by default and fix AVE1 performance
+
+---
+ arch/arm64/boot/dts/apple/t6001.dtsi        | 13 +++++++++++++
+ drivers/media/platform/apple/avd/avd-drv.c  |  6 +++---
+ drivers/media/platform/apple/avd/avd-hevc.c | 11 +++++++++++
+ drivers/media/platform/apple/avd/avd.h      |  2 +-
+ 4 files changed, 28 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/apple/t6001.dtsi b/arch/arm64/boot/dts/apple/t6001.dtsi
+index 717a03d07..3573dbd24 100644
+--- a/arch/arm64/boot/dts/apple/t6001.dtsi
++++ b/arch/arm64/boot/dts/apple/t6001.dtsi
+@@ -319,3 +319,16 @@ &apr1 {
+ 	status = "okay";
+ };
+ #endif
++
++#if defined(APPLE_USE_PMP) && !defined(APPLE_T6000_SUBSET)
++&pmp_report_venc_sys {
++	/delete-property/ power-domains;
++};
++
++&ave1 {
++	power-domains = <&ps_venc1_dma>, <&ps_venc1_pipe4>,
++			<&ps_venc1_pipe5>, <&ps_venc1_me0>,
++			<&ps_venc1_me1>, <&pmp_report_venc_sys>;
++	power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
++};
++#endif
+diff --git a/drivers/media/platform/apple/avd/avd-drv.c b/drivers/media/platform/apple/avd/avd-drv.c
+index 53d58b11a..7a93645e2 100644
+--- a/drivers/media/platform/apple/avd/avd-drv.c
++++ b/drivers/media/platform/apple/avd/avd-drv.c
+@@ -46,10 +46,10 @@ static void calc_tile_meta(u32 w, u32 h, u32 bpb, u32 tile_dim,
+ }
+ 
+ /* EXPERIMENTAL (avd-hevc444) parameters; see avd.h. */
+-bool avd_experimental_444;
++bool avd_experimental_444 = true;
+ module_param_named(experimental_444, avd_experimental_444, bool, 0444);
+ MODULE_PARM_DESC(experimental_444,
+-		 "EXPERIMENTAL: allow HEVC 8-bit 4:4:4 into NV24 buffers (default 0 = stock behaviour)");
++		 "EXPERIMENTAL: allow HEVC 8-bit 4:4:4 into NV24 buffers (default 1 = enabled)");
+ 
+ unsigned int avd_exp444_uv_stride_mult = 2;
+ module_param_named(exp444_uv_stride_mult, avd_exp444_uv_stride_mult, uint, 0444);
+@@ -74,7 +74,7 @@ MODULE_PARM_DESC(exp444_layout,
+ unsigned int avd_exp444_max_dim = AVD_EXP444_DEFAULT_MAX_DIM;
+ module_param_named(exp444_max_dim, avd_exp444_max_dim, uint, 0644);
+ MODULE_PARM_DESC(exp444_max_dim,
+-		 "EXPERIMENTAL: largest 4:4:4 picture width and height (default 2048, at most 4096); checked for every SPS and frame");
++		 "EXPERIMENTAL: largest 4:4:4 picture width and height (default 4096, at most 4096); checked for every SPS and frame");
+ 
+ bool avd_exp444_probe;
+ module_param_named(exp444_probe, avd_exp444_probe, bool, 0644);
+diff --git a/drivers/media/platform/apple/avd/avd-hevc.c b/drivers/media/platform/apple/avd/avd-hevc.c
+index 39d0f303d..1c298aedf 100644
+--- a/drivers/media/platform/apple/avd/avd-hevc.c
++++ b/drivers/media/platform/apple/avd/avd-hevc.c
+@@ -2020,6 +2020,17 @@ static int avd_hevc_run(struct avd_ctx *ctx)
+ 		ret = -EINVAL;
+ 		goto complete;
+ 	}
++	if (avd_experimental_444 &&
++	    run.sps->chroma_format_idc == 3 &&
++	    (run.sps->pic_width_in_luma_samples > 2048 ||
++	     run.sps->pic_height_in_luma_samples > 2048) &&
++	    payload > 2U * 1024 * 1024) {
++		dev_err_ratelimited(ctx->dev->dev,
++		    "HEVC 444: large-picture FIFO safety limit exceeded\n");
++		ret = -EINVAL;
++		goto complete;
++	}
++
+ 	avd_hevc_normalize_slices(&run, payload);
+ 	ret = avd_hevc_check_slices(run.sps, run.pps, run.decode, run.sl,
+ 				    run.num_slices, run.entry_point_offsets,
+diff --git a/drivers/media/platform/apple/avd/avd.h b/drivers/media/platform/apple/avd/avd.h
+index 9659e9047..cf65a40b1 100644
+--- a/drivers/media/platform/apple/avd/avd.h
++++ b/drivers/media/platform/apple/avd/avd.h
+@@ -231,7 +231,7 @@ extern unsigned int avd_exp_max_frame_bytes;
+  * dma-safety-review.md section 10); the FIFO then also has a guard area
+  * (AVD_EXP444_FIFO_GUARD).
+  */
+-#define AVD_EXP444_DEFAULT_MAX_DIM	2048
++#define AVD_EXP444_DEFAULT_MAX_DIM	4096
+ #define AVD_EXP444_HARD_MAX_DIM		4096
+ #define AVD_EXP444_FIFO_GUARD		(4 * 1024 * 1024)
+ 
+-- 
+2.56.1
+
+
+From eca8056e8a78978193a197bb995d86b31b1ff362 Mon Sep 17 00:00:00 2001
+From: Brian Merchant <317765071+brianmerchant@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 19:32:28 -0600
+Subject: [PATCH 5/5] media: apple: avd: experimental P210 decoding support
+
+Add P210 capture layout and enable H264 and HEVC 10-bit 4:2:2 format negotiation.
+
+Reference: Sofus Forstreuter's November 28, 2026 P210 media patch.
+
+Developed with AI assistance. Hardware validation pending.
+---
+ .../media/platform/apple/avd/avd-fmt-test.c   | 31 +++++++++++++++++++
+ .../media/platform/apple/avd/avd-h264-test.c  |  2 +-
+ drivers/media/platform/apple/avd/avd-h264.c   |  3 --
+ .../media/platform/apple/avd/avd-hevc-test.c  |  2 +-
+ drivers/media/platform/apple/avd/avd-hevc.c   |  3 --
+ drivers/media/platform/apple/avd/avd-v4l2.c   |  6 ++--
+ drivers/media/v4l2-core/v4l2-common.c         |  1 +
+ drivers/media/v4l2-core/v4l2-ioctl.c          |  1 +
+ include/uapi/linux/videodev2.h                |  1 +
+ 9 files changed, 38 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/media/platform/apple/avd/avd-fmt-test.c b/drivers/media/platform/apple/avd/avd-fmt-test.c
+index 63a935a2a..63a8652d8 100644
+--- a/drivers/media/platform/apple/avd/avd-fmt-test.c
++++ b/drivers/media/platform/apple/avd/avd-fmt-test.c
+@@ -14,6 +14,7 @@ static const struct avd_decoded_fmt_desc avd_fmt_test_decoded[] = {
+ 	{ .fourcc = V4L2_PIX_FMT_NV12, .image_fmt = AVD_IMG_FMT_420_8BIT },
+ 	{ .fourcc = V4L2_PIX_FMT_P010, .image_fmt = AVD_IMG_FMT_420_10BIT },
+ 	{ .fourcc = V4L2_PIX_FMT_NV16, .image_fmt = AVD_IMG_FMT_422_8BIT },
++	{ .fourcc = V4L2_PIX_FMT_P210, .image_fmt = AVD_IMG_FMT_422_10BIT },
+ };
+ 
+ static const struct avd_coded_fmt_desc avd_fmt_test_desc = {
+@@ -132,11 +133,41 @@ static void avd_fmt_scratch_depth_test(struct kunit *test)
+ 			avd_check_run_image_fmt(ctx, AVD_IMG_FMT_420_10BIT), 0);
+ }
+ 
++
++static void avd_fmt_p210_test(struct kunit *test)
++{
++	struct v4l2_pix_format_mplane pix = {};
++	struct avd_ctx *ctx;
++
++	v4l2_fill_pixfmt_mp(&pix, V4L2_PIX_FMT_P210, 3840, 2160);
++
++	KUNIT_EXPECT_EQ(test, pix.num_planes, 1);
++	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 7680U);
++	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].sizeimage, 33177600U);
++
++	ctx = avd_fmt_test_ctx(test, AVD_IMG_FMT_422_10BIT,
++			       V4L2_PIX_FMT_P210);
++
++	KUNIT_EXPECT_EQ(test,
++			avd_check_run_image_fmt(ctx, AVD_IMG_FMT_422_10BIT),
++			0);
++	KUNIT_EXPECT_EQ(test,
++			avd_check_run_image_fmt(ctx, AVD_IMG_FMT_420_10BIT),
++			-EINVAL);
++
++	ctx->decoded_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_P010;
++
++	KUNIT_EXPECT_EQ(test,
++			avd_check_run_image_fmt(ctx, AVD_IMG_FMT_422_10BIT),
++			-EINVAL);
++}
++
+ static struct kunit_case avd_fmt_test_cases[] = {
+ 	KUNIT_CASE(avd_fmt_any_test),
+ 	KUNIT_CASE(avd_fmt_any_p010_test),
+ 	KUNIT_CASE(avd_fmt_10bit_test),
+ 	KUNIT_CASE(avd_fmt_422_test),
++	KUNIT_CASE(avd_fmt_p210_test),
+ 	KUNIT_CASE(avd_fmt_comp_mismatch_test),
+ 	KUNIT_CASE(avd_fmt_scratch_depth_test),
+ 	{}
+diff --git a/drivers/media/platform/apple/avd/avd-h264-test.c b/drivers/media/platform/apple/avd/avd-h264-test.c
+index 3c8888f06..45411fd4e 100644
+--- a/drivers/media/platform/apple/avd/avd-h264-test.c
++++ b/drivers/media/platform/apple/avd/avd-h264-test.c
+@@ -219,7 +219,7 @@ static void avd_sps_fmt_init_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, avd_h264_validate_sps_fmt(ctx, &sps), -EINVAL);
+ 	KUNIT_EXPECT_EQ(test, avd_h264_validate_sps_ctrl(ctx, &sps, false), -EINVAL);
+ 	sps.chroma_format_idc = 2;
+-	KUNIT_EXPECT_EQ(test, avd_h264_validate_sps_fmt(ctx, &sps), -EINVAL);
++	KUNIT_EXPECT_EQ(test, avd_h264_validate_sps_fmt(ctx, &sps), 0);
+ 	sps.chroma_format_idc = 1;
+ 	sps.bit_depth_luma_minus8 = 4;
+ 	sps.bit_depth_chroma_minus8 = 4;
+diff --git a/drivers/media/platform/apple/avd/avd-h264.c b/drivers/media/platform/apple/avd/avd-h264.c
+index ac02aa7b2..b9b6dec49 100644
+--- a/drivers/media/platform/apple/avd/avd-h264.c
++++ b/drivers/media/platform/apple/avd/avd-h264.c
+@@ -740,9 +740,6 @@ avd_h264_validate_sps_fmt(struct avd_ctx *ctx,
+ 	if (sps->bit_depth_luma_minus8 != 0 && sps->bit_depth_luma_minus8 != 2)
+ 		/* Only 8 and 10 bit have capture formats */
+ 		return -EINVAL;
+-	if (sps->chroma_format_idc == 2 && sps->bit_depth_luma_minus8 == 2)
+-		/* 4:2:2 10 bit would need P210; P010 is too small for its chroma */
+-		return -EINVAL;
+ 
+ 	return 0;
+ }
+diff --git a/drivers/media/platform/apple/avd/avd-hevc-test.c b/drivers/media/platform/apple/avd/avd-hevc-test.c
+index 09eac2716..a93a870ec 100644
+--- a/drivers/media/platform/apple/avd/avd-hevc-test.c
++++ b/drivers/media/platform/apple/avd/avd-hevc-test.c
+@@ -94,7 +94,7 @@ static void avd_hevc_sps_fmt_init_test(struct kunit *test)
+ 	sps.chroma_format_idc = 3;
+ 	KUNIT_EXPECT_EQ(test, avd_hevc_validate_sps_fmt(ctx, &sps), -EINVAL);
+ 	sps.chroma_format_idc = 2;
+-	KUNIT_EXPECT_EQ(test, avd_hevc_validate_sps_fmt(ctx, &sps), -EINVAL);
++	KUNIT_EXPECT_EQ(test, avd_hevc_validate_sps_fmt(ctx, &sps), 0);
+ 	sps.chroma_format_idc = 1;
+ 	sps.bit_depth_luma_minus8 = 4;
+ 	sps.bit_depth_chroma_minus8 = 4;
+diff --git a/drivers/media/platform/apple/avd/avd-hevc.c b/drivers/media/platform/apple/avd/avd-hevc.c
+index 1c298aedf..ad4909a7f 100644
+--- a/drivers/media/platform/apple/avd/avd-hevc.c
++++ b/drivers/media/platform/apple/avd/avd-hevc.c
+@@ -1299,9 +1299,6 @@ avd_hevc_validate_sps_fmt(struct avd_ctx *ctx,
+ 	if (sps->bit_depth_luma_minus8 != 0 && sps->bit_depth_luma_minus8 != 2)
+ 		/* Only 8 and 10 bit have capture formats */
+ 		return -EINVAL;
+-	if (sps->chroma_format_idc == 2 && sps->bit_depth_luma_minus8 == 2)
+-		/* 4:2:2 10 bit would need P210, which is not offered */
+-		return -EINVAL;
+ 	if (sps->chroma_format_idc == 3 && avd_experimental_444)
+ 		return avd_hevc_exp444_validate_sps(ctx, sps);
+ 	if (sps->chroma_format_idc > 2)
+diff --git a/drivers/media/platform/apple/avd/avd-v4l2.c b/drivers/media/platform/apple/avd/avd-v4l2.c
+index 16cef201a..ac9816317 100644
+--- a/drivers/media/platform/apple/avd/avd-v4l2.c
++++ b/drivers/media/platform/apple/avd/avd-v4l2.c
+@@ -327,8 +327,7 @@ static const struct avd_decoded_fmt_desc avd_hevc_decoded_fmts[] = {
+ 		.image_fmt = AVD_IMG_FMT_422_8BIT,
+ 	},
+ 	{
+-		/* TODO: missing P210 */
+-		.fourcc = V4L2_PIX_FMT_P010,
++		.fourcc = V4L2_PIX_FMT_P210,
+ 		.image_fmt = AVD_IMG_FMT_422_10BIT,
+ 	},
+ 	{
+@@ -407,8 +406,7 @@ static const struct avd_decoded_fmt_desc avd_h264_decoded_fmts[] = {
+ 		.image_fmt = AVD_IMG_FMT_422_8BIT,
+ 	},
+ 	{
+-		/* TODO: missing P210 */
+-		.fourcc = V4L2_PIX_FMT_P010,
++		.fourcc = V4L2_PIX_FMT_P210,
+ 		.image_fmt = AVD_IMG_FMT_422_10BIT,
+ 	},
+ };
+diff --git a/drivers/media/v4l2-core/v4l2-common.c b/drivers/media/v4l2-core/v4l2-common.c
+index 65db7340a..5e2fedeab 100644
+--- a/drivers/media/v4l2-core/v4l2-common.c
++++ b/drivers/media/v4l2-core/v4l2-common.c
+@@ -324,6 +324,7 @@ const struct v4l2_format_info *v4l2_format_info(u32 format)
+ 		{ .format = V4L2_PIX_FMT_NV24,    .pixel_enc = V4L2_PIXEL_ENC_YUV, .mem_planes = 1, .comp_planes = 2, .bpp = { 1, 2, 0, 0 }, .bpp_div = { 1, 1, 1, 1 }, .hdiv = 1, .vdiv = 1 },
+ 		{ .format = V4L2_PIX_FMT_NV42,    .pixel_enc = V4L2_PIXEL_ENC_YUV, .mem_planes = 1, .comp_planes = 2, .bpp = { 1, 2, 0, 0 }, .bpp_div = { 1, 1, 1, 1 }, .hdiv = 1, .vdiv = 1 },
+ 		{ .format = V4L2_PIX_FMT_P010,    .pixel_enc = V4L2_PIXEL_ENC_YUV, .mem_planes = 1, .comp_planes = 2, .bpp = { 2, 2, 0, 0 }, .bpp_div = { 1, 1, 1, 1 }, .hdiv = 2, .vdiv = 1 },
++		{ .format = V4L2_PIX_FMT_P210,    .pixel_enc = V4L2_PIXEL_ENC_YUV, .mem_planes = 1, .comp_planes = 2, .bpp = { 2, 4, 0, 0 }, .bpp_div = { 1, 1, 1, 1 }, .hdiv = 2, .vdiv = 1 },
+ 		{ .format = V4L2_PIX_FMT_P012,    .pixel_enc = V4L2_PIXEL_ENC_YUV, .mem_planes = 1, .comp_planes = 2, .bpp = { 2, 4, 0, 0 }, .bpp_div = { 1, 1, 1, 1 }, .hdiv = 2, .vdiv = 2 },
+ 
+ 		{ .format = V4L2_PIX_FMT_YUV410,  .pixel_enc = V4L2_PIXEL_ENC_YUV, .mem_planes = 1, .comp_planes = 3, .bpp = { 1, 1, 1, 0 }, .bpp_div = { 1, 1, 1, 1 }, .hdiv = 4, .vdiv = 4 },
+diff --git a/drivers/media/v4l2-core/v4l2-ioctl.c b/drivers/media/v4l2-core/v4l2-ioctl.c
+index 28cec1777..a3f9aecb4 100644
+--- a/drivers/media/v4l2-core/v4l2-ioctl.c
++++ b/drivers/media/v4l2-core/v4l2-ioctl.c
+@@ -1368,6 +1368,7 @@ static void v4l_fill_fmtdesc(struct v4l2_fmtdesc *fmt)
+ 	case V4L2_PIX_FMT_NV24:		descr = "Y/UV 4:4:4"; break;
+ 	case V4L2_PIX_FMT_NV42:		descr = "Y/VU 4:4:4"; break;
+ 	case V4L2_PIX_FMT_P010:		descr = "10-bit Y/UV 4:2:0"; break;
++	case V4L2_PIX_FMT_P210:		descr = "10-bit Y/UV 4:2:2"; break;
+ 	case V4L2_PIX_FMT_P012:		descr = "12-bit Y/UV 4:2:0"; break;
+ 	case V4L2_PIX_FMT_NV12_4L4:	descr = "Y/UV 4:2:0 (4x4 Linear)"; break;
+ 	case V4L2_PIX_FMT_NV12_16L16:	descr = "Y/UV 4:2:0 (16x16 Linear)"; break;
+diff --git a/include/uapi/linux/videodev2.h b/include/uapi/linux/videodev2.h
+index 8f6b6b800..4b2c89340 100644
+--- a/include/uapi/linux/videodev2.h
++++ b/include/uapi/linux/videodev2.h
+@@ -658,6 +658,7 @@ struct v4l2_pix_format {
+ #define V4L2_PIX_FMT_NV24    v4l2_fourcc('N', 'V', '2', '4') /* 24  Y/CbCr 4:4:4  */
+ #define V4L2_PIX_FMT_NV42    v4l2_fourcc('N', 'V', '4', '2') /* 24  Y/CrCb 4:4:4  */
+ #define V4L2_PIX_FMT_P010    v4l2_fourcc('P', '0', '1', '0') /* 24  Y/CbCr 4:2:0 10-bit per component */
++#define V4L2_PIX_FMT_P210    v4l2_fourcc('P', '2', '1', '0') /* 32 Y/CbCr 4:2:2 10-bit per component */
+ #define V4L2_PIX_FMT_P012    v4l2_fourcc('P', '0', '1', '2') /* 24  Y/CbCr 4:2:0 12-bit per component */
+ 
+ #define V4L2_PIX_FMT_P216    v4l2_fourcc('P', '2', '1', '6') /* 32  Y/CbCr 4:2:2 16-bit */
+-- 
+2.56.1
+

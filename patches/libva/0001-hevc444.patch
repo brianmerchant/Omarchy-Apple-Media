@@ -1,0 +1,576 @@
+diff --git c/src/codec_hevc.c w/src/codec_hevc.c
+index dd9b15a..3233e86 100644
+--- c/src/codec_hevc.c
++++ w/src/codec_hevc.c
+@@ -11,6 +11,7 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  */
+ 
++#include <stddef.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -1247,14 +1248,26 @@ static VAStatus hevc_begin_picture(struct v4l2r_context *ctx)
+ 	return VA_STATUS_SUCCESS;
+ }
+ 
+-static VAStatus hevc_store_slice_params(struct hevc_context *codec,
++static VAStatus hevc_store_slice_params(struct v4l2r_context *ctx,
++					struct hevc_context *codec,
+ 					struct v4l2r_buffer *buf)
+ {
+ 	const VASliceParameterBufferHEVC *elements = buf->data;
+ 	unsigned int count = buf->nb_elements;
++	size_t stride = sizeof(*elements);
+ 
+-	if (buf->element_size != sizeof(*elements) ||
+-	    count > UINT32_MAX - codec->nb_va_slices)
++	/*
++	 * avd-hevc444: for range-extension profiles clients (FFmpeg) send
++	 * VASliceParameterBufferHEVCExtension, the base parameters followed by
++	 * VASliceParameterBufferHEVCRext. Only the base part has a V4L2
++	 * representation; the slice-level RExt tool flag must be clear.
++	 */
++	if (ctx->profile == VAProfileHEVCMain444 &&
++	    buf->element_size == sizeof(VASliceParameterBufferHEVCExtension))
++		stride = sizeof(VASliceParameterBufferHEVCExtension);
++	else if (buf->element_size != sizeof(*elements))
++		return VA_STATUS_ERROR_INVALID_BUFFER;
++	if (count > UINT32_MAX - codec->nb_va_slices)
+ 		return VA_STATUS_ERROR_INVALID_BUFFER;
+ 
+ 	if (v4l2r_array_reserve((void **)&codec->va_slices,
+@@ -1263,8 +1276,24 @@ static VAStatus hevc_store_slice_params(struct hevc_context *codec,
+ 				sizeof(*elements)) < 0)
+ 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
+ 
+-	memcpy(&codec->va_slices[codec->nb_va_slices], elements,
+-	       count * sizeof(*elements));
++	for (unsigned int i = 0; i < count; i++) {
++		const uint8_t *element = (const uint8_t *)buf->data + i * stride;
++
++		if (stride != sizeof(*elements)) {
++			const VASliceParameterBufferHEVCExtension *ext =
++				(const void *)element;
++
++			if (ext->rext.slice_ext_flags.bits.cu_chroma_qp_offset_enabled_flag) {
++				v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_WARNING,
++					   V4L2R_DIAG_UNSUPPORTED, "hevc-rext", 0,
++					   "hevc: cu_chroma_qp_offset_enabled_flag has no "
++					   "V4L2 representation");
++				return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
++			}
++		}
++		memcpy(&codec->va_slices[codec->nb_va_slices + i], element,
++		       sizeof(*elements));
++	}
+ 	codec->nb_va_slices += count;
+ 
+ 	return VA_STATUS_SUCCESS;
+@@ -1284,17 +1313,60 @@ static VAStatus hevc_store_slice_params(struct hevc_context *codec,
+  * check keeps the boundary in the driver for every backend, so a client sees
+  * the same rejection whether or not its kernel was patched.
+  */
+-static VAStatus hevc_check_picture_format(struct v4l2r_context *ctx,
+-					  const VAPictureParameterBufferHEVC *pic)
++/*
++ * avd-hevc444: VAProfileHEVCMain444 is negotiated for 8-bit 4:4:4 into NV24
++ * on decoders that accept such an SPS (video_device_probe_hevc_444). The V4L2
++ * HEVC controls have no range-extension fields, so any RExt coding tool would
++ * be silently dropped and the picture decoded wrongly: refuse every non-zero
++ * VAPictureParameterBufferHEVCRext field instead. Clients send the RExt part
++ * after the base parameters (VAPictureParameterBufferHEVCExtension); without
++ * it the tools cannot be shown to be off, so it is required.
++ */
++static const char *hevc_rext_refusal(const struct v4l2r_buffer *buf)
+ {
++	const VAPictureParameterBufferHEVCExtension *ext = buf->data;
++	const VAPictureParameterBufferHEVCRext *rext = &ext->rext;
++
++	if (v4l2r_buffer_bytes(buf) < offsetof(VAPictureParameterBufferHEVCExtension, rext) +
++				     sizeof(*rext))
++		return "no range-extension parameters (cannot verify RExt tools are off)";
++	if (rext->range_extension_pic_fields.value)
++		return "range-extension coding tool enabled (no V4L2 representation)";
++	if (rext->diff_cu_chroma_qp_offset_depth ||
++	    rext->chroma_qp_offset_list_len_minus1 ||
++	    rext->log2_sao_offset_scale_luma ||
++	    rext->log2_sao_offset_scale_chroma ||
++	    rext->log2_max_transform_skip_block_size_minus2)
++		return "range-extension parameter set (no V4L2 representation)";
++	for (unsigned int i = 0; i < 6; i++)
++		if (rext->cb_qp_offset_list[i] || rext->cr_qp_offset_list[i])
++			return "chroma QP offset list set (no V4L2 representation)";
++	/* Screen-content tools only follow in a full extension buffer. */
++	if (v4l2r_buffer_bytes(buf) >= sizeof(*ext) &&
++	    ext->scc.screen_content_pic_fields.value)
++		return "screen-content coding tool enabled (no V4L2 representation)";
++	return NULL;
++}
++
++static VAStatus hevc_check_picture_format(struct v4l2r_context *ctx,
++					  const struct v4l2r_buffer *buf)
++{
++	const VAPictureParameterBufferHEVC *pic = buf->data;
+ 	unsigned int luma = 8 + pic->bit_depth_luma_minus8;
+ 	unsigned int chroma = 8 + pic->bit_depth_chroma_minus8;
+ 	unsigned int max_depth = ctx->bit_depth ? ctx->bit_depth : 8;
++	unsigned int want_cfi = ctx->profile == VAProfileHEVCMain444 ? 3 : 1;
+ 	const char *reason;
+ 
+-	if (pic->pic_fields.bits.chroma_format_idc != 1 ||
++	if (pic->pic_fields.bits.chroma_format_idc != want_cfi ||
+ 	    pic->pic_fields.bits.separate_colour_plane_flag)
+-		reason = "only 4:2:0 output is negotiated";
++		reason = want_cfi == 3 ?
++			 "only 4:4:4 output is negotiated" :
++			 "only 4:2:0 output is negotiated";
++	else if (want_cfi == 3 && (luma != 8 || chroma != 8))
++		reason = "4:4:4 is supported at 8 bits only";
++	else if (want_cfi == 3 && (reason = hevc_rext_refusal(buf)))
++		;
+ 	else if (luma != chroma)
+ 		reason = "unequal luma/chroma bit depth";
+ 	else if (luma != 8 && luma != 10)
+@@ -1325,7 +1397,7 @@ static VAStatus hevc_render_buffer_impl(struct v4l2r_context *ctx,
+ 	case VAPictureParameterBufferType:
+ 		if (v4l2r_buffer_bytes(buf) < sizeof(codec->va_pic))
+ 			return VA_STATUS_ERROR_INVALID_BUFFER;
+-		status = hevc_check_picture_format(ctx, buf->data);
++		status = hevc_check_picture_format(ctx, buf);
+ 		if (status != VA_STATUS_SUCCESS)
+ 			return status;
+ 		codec->va_pic = *(const VAPictureParameterBufferHEVC *)buf->data;
+@@ -1338,7 +1410,7 @@ static VAStatus hevc_render_buffer_impl(struct v4l2r_context *ctx,
+ 		hevc_fill_scaling_matrix(codec, buf->data);
+ 		return VA_STATUS_SUCCESS;
+ 	case VASliceParameterBufferType:
+-		return hevc_store_slice_params(codec, buf);
++		return hevc_store_slice_params(ctx, codec, buf);
+ 	case VASliceDataBufferType:
+ 		while (codec->slices_consumed < codec->nb_va_slices) {
+ 			status = hevc_process_slice(ctx,
+@@ -1382,18 +1454,21 @@ static VAStatus hevc_end_picture(struct v4l2r_context *ctx)
+ 	return status;
+ }
+ 
+-/* Range-extension (Main12, 4:2:2, 4:4:4), monochrome and SCC profiles are
+- * deliberately absent: see docs/HEVC_RANGE_EXTENSIONS.md before adding one. */
++/* Range-extension (Main12, 4:2:2, 4:4:4 above 8 bits), monochrome and SCC
++ * profiles are deliberately absent: see docs/HEVC_RANGE_EXTENSIONS.md before
++ * adding one. avd-hevc444: Main444 (8-bit, RExt tools off) is offered only on
++ * decoders that pass video_device_probe_hevc_444(). */
+ static const VAProfile hevc_profiles[] = {
+ 	VAProfileHEVCMain,
+ 	VAProfileHEVCMain10,
++	VAProfileHEVCMain444,
+ };
+ 
+ const struct v4l2r_codec v4l2r_codec_hevc = {
+ 	.name = "hevc",
+ 	.pixelformat = V4L2_PIX_FMT_HEVC_SLICE,
+ 	.profiles = hevc_profiles,
+-	.nb_profiles = 2,
++	.nb_profiles = sizeof(hevc_profiles) / sizeof(hevc_profiles[0]),
+ 	.priv_size = sizeof(struct hevc_context),
+ 	.init = hevc_init,
+ 	.uninit = hevc_uninit,
+diff --git c/src/context.c w/src/context.c
+index 8ecec98..68fc84e 100644
+--- c/src/context.c
++++ w/src/context.c
+@@ -259,6 +259,10 @@ static int select_capture_format(struct v4l2r_context *ctx,
+ 			score += 2;
+ 		if (info->linear && info->va_fourcc && depth_ok)
+ 			score += 4;
++		/* avd-hevc444: an NV12 and an NV24 candidate are both 8-bit;
++		 * take the chroma format the profile negotiated. */
++		if (info->rt_format & v4l2r_profile_rt_format(ctx->profile))
++			score += 1;
+ 
+ 		if (score > best_score) {
+ 			best_score = score;
+diff --git c/src/driver.c w/src/driver.c
+index 71d3924..54f27b6 100644
+--- c/src/driver.c
++++ w/src/driver.c
+@@ -144,6 +144,8 @@ unsigned int v4l2r_profile_rt_format(VAProfile profile)
+ 		return VA_RT_FORMAT_YUV420_10;
+ 	case VAProfileAV1Profile0:
+ 		return VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10;
++	case VAProfileHEVCMain444:
++		return VA_RT_FORMAT_YUV444;
+ 	default:
+ 		return VA_RT_FORMAT_YUV420;
+ 	}
+@@ -162,6 +164,11 @@ static const struct v4l2r_format_info format_infos[] = {
+ #endif
+ 	{ V4L2_PIX_FMT_NV16, DRM_FORMAT_NV16, DRM_FORMAT_MOD_LINEAR,
+ 	  0, VA_RT_FORMAT_YUV422, 8, true },
++	/* avd-hevc444: libva has no NV24 FOURCC. Images are planar 444P,
++	 * filled by GetImage deinterleaving the CbCr plane (no DeriveImage);
++	 * DRM PRIME export describes the real NV24 memory. */
++	{ V4L2_PIX_FMT_NV24, DRM_FORMAT_NV24, DRM_FORMAT_MOD_LINEAR,
++	  VA_FOURCC_444P, VA_RT_FORMAT_YUV444, 8, true },
+ #if defined(V4L2_PIX_FMT_NV20) && defined(DRM_FORMAT_NV20)
+ 	{ V4L2_PIX_FMT_NV20, DRM_FORMAT_NV20, DRM_FORMAT_MOD_LINEAR,
+ 	  0, VA_RT_FORMAT_YUV422_10, 10, false },
+@@ -317,6 +324,75 @@ static bool video_device_probe_hevc_10bit(int fd, uint32_t output_type)
+ }
+ #endif
+ 
++/*
++ * avd-hevc444: the same probe for an 8-bit 4:4:4 SPS. Kernels without the
++ * experimental 4:4:4 path refuse chroma_format_idc 3, so Main444 is only
++ * advertised where the decoder takes it and clients fall back to software
++ * elsewhere. The kernel cannot see range-extension tools (no uAPI fields);
++ * hevc_check_picture_format() refuses those in userspace.
++ */
++#if HAVE_V4L2_CTRL_HEVC
++static bool video_device_probe_hevc_444(int fd, uint32_t output_type)
++{
++	bool mplane = V4L2_TYPE_IS_MULTIPLANAR(output_type);
++	struct v4l2_format format = { .type = output_type };
++	struct v4l2_ctrl_hevc_sps sps = {
++		.chroma_format_idc = 3,
++		.log2_max_pic_order_cnt_lsb_minus4 = 4,
++		.log2_diff_max_min_luma_coding_block_size = 3,
++		.log2_diff_max_min_luma_transform_block_size = 3,
++		.sps_max_dec_pic_buffering_minus1 = 4,
++	};
++	struct v4l2_ext_control control = {
++		.id = V4L2_CID_STATELESS_HEVC_SPS,
++		.ptr = &sps,
++		.size = sizeof(sps),
++	};
++	struct v4l2_ext_controls controls = {
++		.count = 1,
++		.controls = &control,
++	};
++
++	if (mplane) {
++		format.fmt.pix_mp.width = 1920;
++		format.fmt.pix_mp.height = 1088;
++		format.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_HEVC_SLICE;
++		format.fmt.pix_mp.num_planes = 1;
++	} else {
++		format.fmt.pix.width = 1920;
++		format.fmt.pix.height = 1088;
++		format.fmt.pix.pixelformat = V4L2_PIX_FMT_HEVC_SLICE;
++	}
++
++	if (ioctl(fd, VIDIOC_S_FMT, &format) < 0)
++		return false;
++
++	if (mplane) {
++		sps.pic_width_in_luma_samples = format.fmt.pix_mp.width;
++		sps.pic_height_in_luma_samples = format.fmt.pix_mp.height;
++	} else {
++		sps.pic_width_in_luma_samples = format.fmt.pix.width;
++		sps.pic_height_in_luma_samples = format.fmt.pix.height;
++	}
++
++	if (ioctl(fd, VIDIOC_S_EXT_CTRLS, &controls) < 0)
++		return false;
++
++	/* The decoder must then offer NV24 on CAPTURE. */
++	struct v4l2_fmtdesc fmtdesc = {
++		.type = mplane ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE :
++				 V4L2_BUF_TYPE_VIDEO_CAPTURE,
++	};
++	bool nv24 = false;
++	while (ioctl(fd, VIDIOC_ENUM_FMT, &fmtdesc) >= 0) {
++		if (fmtdesc.pixelformat == V4L2_PIX_FMT_NV24)
++			nv24 = true;
++		fmtdesc.index++;
++	}
++	return nv24;
++}
++#endif
++
+ bool v4l2r_probe_h264_10bit(int fd, uint32_t output_type)
+ {
+ #if HAVE_V4L2_CTRL_H264 && VA_CHECK_VERSION(1, 18, 0)
+@@ -430,11 +506,14 @@ static bool video_device_is_request_decoder(const char *path,
+ 
+ 	decoder->hevc_10bit = false;
+ 	decoder->h264_10bit = false;
++	decoder->hevc_444 = false;
+ 	for (unsigned int i = 0; i < decoder->nb_pixelformats; i++) {
+ #if HAVE_V4L2_CTRL_HEVC
+ 		if (decoder->pixelformats[i] == V4L2_PIX_FMT_HEVC_SLICE) {
+ 			decoder->hevc_10bit =
+ 				video_device_probe_hevc_10bit(fd, output_type);
++			decoder->hevc_444 =
++				video_device_probe_hevc_444(fd, output_type);
+ 		}
+ #endif
+ #if HAVE_V4L2_CTRL_H264
+@@ -701,6 +780,13 @@ static bool driver_supports_profile(struct v4l2r_driver *drv, VAProfile profile)
+ 	if (profile == VAProfileHEVCMain10 && !driver_supports_hevc_10bit(drv))
+ 		return false;
+ 
++	if (profile == VAProfileHEVCMain444) {
++		for (unsigned int i = 0; i < drv->nb_decoders; i++)
++			if (drv->decoders[i].hevc_444)
++				return true;
++		return false;
++	}
++
+ #if VA_CHECK_VERSION(1, 18, 0)
+ 	if (profile == VAProfileH264High10) {
+ 		if (drv->h264_high10 == V4L2R_H264_HIGH10_OFF)
+diff --git c/src/image.c w/src/image.c
+index 493ada6..daa0cb8 100644
+--- c/src/image.c
++++ w/src/image.c
+@@ -30,6 +30,12 @@ static const VAImageFormat image_formats[] = {
+ 		.byte_order = VA_LSB_FIRST,
+ 		.bits_per_pixel = 24,
+ 	},
++	{
++		/* avd-hevc444: planar readback of NV24 surfaces. */
++		.fourcc = VA_FOURCC_444P,
++		.byte_order = VA_LSB_FIRST,
++		.bits_per_pixel = 24,
++	},
+ };
+ 
+ VAStatus v4l2r_QueryImageFormats(VADriverContextP va_ctx, VAImageFormat *formats,
+@@ -54,11 +60,22 @@ static VAStatus image_setup_layout(VAImage *image, uint32_t fourcc,
+ 	uint64_t data_size = (uint64_t)chroma_offset +
+ 		(uint64_t)pitch * ((height + 1u) / 2);
+ 
++	if (fourcc == VA_FOURCC_444P)
++		data_size = (uint64_t)pitch * height * 3;
++
+ 	if (!width || !height || width > UINT16_MAX || height > UINT16_MAX ||
+ 	    data_size > UINT32_MAX)
+ 		return VA_STATUS_ERROR_INVALID_PARAMETER;
+ 
+ 	switch (fourcc) {
++	case VA_FOURCC_444P:
++		image->num_planes = 3;
++		for (unsigned int p = 0; p < 3; p++) {
++			image->pitches[p] = pitch;
++			image->offsets[p] = p * pitch * height;
++		}
++		image->data_size = data_size;
++		break;
+ 	case VA_FOURCC_NV12:
+ 	case VA_FOURCC_P010:
+ 		image->num_planes = 2;
+@@ -92,7 +109,8 @@ VAStatus v4l2r_CreateImage(VADriverContextP va_ctx, VAImageFormat *format,
+ 	    width > UINT16_MAX || height > UINT16_MAX)
+ 		return VA_STATUS_ERROR_INVALID_PARAMETER;
+ 
+-	if (format->fourcc != VA_FOURCC_NV12 && format->fourcc != VA_FOURCC_P010)
++	if (format->fourcc != VA_FOURCC_NV12 && format->fourcc != VA_FOURCC_P010 &&
++	    format->fourcc != VA_FOURCC_444P)
+ 		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+ 
+ 	pthread_mutex_lock(&drv->mutex);
+@@ -110,7 +128,7 @@ VAStatus v4l2r_CreateImage(VADriverContextP va_ctx, VAImageFormat *format,
+ 	if (format->fourcc == VA_FOURCC_P010)
+ 		pitch *= 2;
+ 	pitch = (pitch + 63) & ~63u;
+-	if ((uint64_t)pitch * height > UINT32_MAX) {
++	if ((uint64_t)pitch * height * 3 > UINT32_MAX) {
+ 		status = VA_STATUS_ERROR_INVALID_PARAMETER;
+ 		goto fail;
+ 	}
+@@ -170,6 +188,11 @@ VAStatus v4l2r_DeriveImage(VADriverContextP va_ctx, VASurfaceID surface_id,
+ 	if (!view.info->linear || !view.info->va_fourcc)
+ 		return VA_STATUS_ERROR_OPERATION_FAILED;
+ 
++	/* avd-hevc444: NV24 memory is not a 444P image; clients fall back to
++	 * CreateImage + GetImage, which deinterleaves. */
++	if (view.pixelformat == V4L2_PIX_FMT_NV24)
++		return VA_STATUS_ERROR_OPERATION_FAILED;
++
+ 	/* Zero-copy is only possible when luma and chroma share one plane. */
+ 	if (view.nb_planes != 1)
+ 		return VA_STATUS_ERROR_OPERATION_FAILED;
+@@ -284,6 +307,67 @@ VAStatus v4l2r_SetImagePalette(VADriverContextP va_ctx, VAImageID image,
+ 	return VA_STATUS_ERROR_UNIMPLEMENTED;
+ }
+ 
++/*
++ * avd-hevc444: copy between an NV24 frame (Y, then CbCr interleaved at twice
++ * the luma pitch, Cb first) and a 444P image. Every accessed row is bounds
++ * checked first. The frame memory may be uncached, so each chroma row is
++ * moved with one memcpy through a bounce row and (de)interleaved there.
++ */
++static VAStatus image_copy_nv24(const struct v4l2r_frame_view *view,
++				const VAImage *image, struct v4l2r_buffer *buffer,
++				unsigned int width, unsigned int height, bool upload)
++{
++	size_t pitch = view->pitch, cpitch = 2 * (size_t)view->pitch;
++	size_t coff = pitch * view->height;
++	uint64_t y_end = (uint64_t)(height - 1) * pitch + width;
++	uint64_t c_end = coff + (uint64_t)(height - 1) * cpitch + 2 * (uint64_t)width;
++	uint8_t *frame, *data, *row;
++
++	if (!width || !height || view->nb_planes != 1 || !view->map[0] ||
++	    !buffer->data || image->num_planes != 3 || width > pitch ||
++	    y_end > view->plane_size[0] || c_end > view->plane_size[0])
++		return VA_STATUS_ERROR_OPERATION_FAILED;
++	for (unsigned int p = 0; p < 3; p++) {
++		uint64_t end = image->offsets[p] +
++			(uint64_t)(height - 1) * image->pitches[p] + width;
++		if (width > image->pitches[p] || end > image->data_size ||
++		    end > v4l2r_buffer_bytes(buffer))
++			return VA_STATUS_ERROR_OPERATION_FAILED;
++	}
++
++	frame = view->map[0];
++	data = buffer->data;
++	for (size_t y = 0; y < height; y++) {
++		uint8_t *f = frame + y * pitch;
++		uint8_t *d = data + image->offsets[0] + y * image->pitches[0];
++		memcpy(upload ? f : d, upload ? d : f, width);
++	}
++
++	row = malloc(2 * (size_t)width);
++	if (!row)
++		return VA_STATUS_ERROR_ALLOCATION_FAILED;
++	for (size_t y = 0; y < height; y++) {
++		uint8_t *f = frame + coff + y * cpitch;
++		uint8_t *cb = data + image->offsets[1] + y * image->pitches[1];
++		uint8_t *cr = data + image->offsets[2] + y * image->pitches[2];
++		if (upload) {
++			for (size_t x = 0; x < width; x++) {
++				row[2 * x] = cb[x];
++				row[2 * x + 1] = cr[x];
++			}
++			memcpy(f, row, 2 * (size_t)width);
++		} else {
++			memcpy(row, f, 2 * (size_t)width);
++			for (size_t x = 0; x < width; x++) {
++				cb[x] = row[2 * x];
++				cr[x] = row[2 * x + 1];
++			}
++		}
++	}
++	free(row);
++	return VA_STATUS_SUCCESS;
++}
++
+ /* Validate every accessed row before copying either plane. Odd widths need
+  * a complete UV pair; the padded backing size alone is not a bounds check. */
+ static VAStatus image_copy(const struct v4l2r_frame_view *view,
+@@ -383,6 +467,8 @@ VAStatus v4l2r_GetImage(VADriverContextP va_ctx, VASurfaceID surface_id,
+ 	if (!buffer)
+ 		return VA_STATUS_ERROR_INVALID_BUFFER;
+ 
++	if (view.pixelformat == V4L2_PIX_FMT_NV24)
++		return image_copy_nv24(&view, image, buffer, width, height, false);
+ 	return image_copy(&view, image, buffer, width, height, false);
+ }
+ 
+@@ -444,6 +530,8 @@ VAStatus v4l2r_PutImage(VADriverContextP va_ctx, VASurfaceID surface_id,
+ 	if (!buffer)
+ 		return VA_STATUS_ERROR_INVALID_BUFFER;
+ 
++	if (view.pixelformat == V4L2_PIX_FMT_NV24)
++		return image_copy_nv24(&view, image, buffer, width, height, true);
+ 	return image_copy(&view, image, buffer, width, height, true);
+ }
+ 
+diff --git c/src/surface.c w/src/surface.c
+index 3dff5de..7dddb80 100644
+--- c/src/surface.c
++++ w/src/surface.c
+@@ -46,7 +46,8 @@ VAStatus v4l2r_CreateSurfaces2(VADriverContextP va_ctx, unsigned int format,
+ 			if (attrib_list[i].value.type != VAGenericValueTypeInteger)
+ 				return VA_STATUS_ERROR_INVALID_PARAMETER;
+ 			fourcc = attrib_list[i].value.value.i;
+-			if (fourcc != VA_FOURCC_NV12 && fourcc != VA_FOURCC_P010)
++			if (fourcc != VA_FOURCC_NV12 && fourcc != VA_FOURCC_P010 &&
++			    fourcc != VA_FOURCC_444P)
+ 				return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+ 		}
+ 	}
+@@ -251,7 +252,10 @@ VAStatus v4l2r_QuerySurfaceAttributes(VADriverContextP va_ctx, VAConfigID config
+ 	attrib_list[i].type = VASurfaceAttribPixelFormat;
+ 	attrib_list[i].flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE;
+ 	attrib_list[i].value.type = VAGenericValueTypeInteger;
+-	attrib_list[i].value.value.i = VA_FOURCC_NV12;
++	/* avd-hevc444: 4:4:4 surfaces are NV24 in memory and read back as
++	 * planar 444P (the only 8-bit 4:4:4 FOURCC FFmpeg maps). */
++	attrib_list[i].value.value.i = (cfg->rt_format & VA_RT_FORMAT_YUV444) ?
++				       VA_FOURCC_444P : VA_FOURCC_NV12;
+ 	i++;
+ 
+ 	/*
+@@ -387,9 +391,25 @@ static void probe_set_bit_depth(int fd, uint32_t coded, uint32_t pixelformat,
+ 		.controls = &control,
+ 	};
+ 
+-	if (pixelformat != V4L2_PIX_FMT_P010)
++	if (pixelformat != V4L2_PIX_FMT_P010 && pixelformat != V4L2_PIX_FMT_NV24)
+ 		return;
+ 
++#if HAVE_V4L2_CTRL_HEVC
++	/* avd-hevc444: NV24 storage is sized from an 8-bit 4:4:4 SPS. */
++	if (pixelformat == V4L2_PIX_FMT_NV24) {
++		if (coded != V4L2_PIX_FMT_HEVC_SLICE)
++			return;
++		hevc.pic_width_in_luma_samples = width;
++		hevc.pic_height_in_luma_samples = height;
++		hevc.chroma_format_idc = 3;
++		control.id = V4L2_CID_STATELESS_HEVC_SPS;
++		control.ptr = &hevc;
++		control.size = sizeof(hevc);
++		(void)ioctl(fd, VIDIOC_S_EXT_CTRLS, &controls);
++		return;
++	}
++#endif
++
+ 	switch (coded) {
+ #if HAVE_V4L2_CTRL_H264
+ 	case V4L2_PIX_FMT_H264_SLICE:
+@@ -665,6 +685,11 @@ VAStatus v4l2r_surface_alloc_backing(struct v4l2r_driver *drv,
+ {
+ 	uint32_t pixelformat = V4L2_PIX_FMT_NV12;
+ 
++	if (surface->fourcc == VA_FOURCC_444P ||
++	    (!surface->fourcc && (surface->rt_format & VA_RT_FORMAT_YUV444)))
++		return backing_alloc(drv, surface, surface->width, surface->height,
++				     V4L2_PIX_FMT_NV24);
++
+ 	/* With a converter around, 10-bit configs hand out NV12 surfaces;
+ 	 * bare P010 only works on decoders that produce it natively. */
+ 	if (surface->fourcc == VA_FOURCC_P010 ||
+@@ -934,6 +959,9 @@ static VAStatus fill_prime_descriptor(const struct v4l2r_frame_view *view,
+ 
+ 	offset1 = pitch * height;
+ 	pitch1 = pitch;
++	/* avd-hevc444: the NV24 CbCr plane is full width, two bytes a pixel. */
++	if (info->drm_format == DRM_FORMAT_NV24)
++		pitch1 = 2 * pitch;
+ 
+ #if defined(V4L2_PIX_FMT_NV12MT_COL128) && defined(V4L2_PIX_FMT_NV12MT_10_COL128)
+ 	if (pixelformat == V4L2_PIX_FMT_NV12MT_COL128 ||
+@@ -962,6 +990,7 @@ static VAStatus fill_prime_descriptor(const struct v4l2r_frame_view *view,
+ 	if ((flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS) && two_planes &&
+ 	    view->nb_planes == 1 &&
+ 	    (info->drm_format == DRM_FORMAT_NV12 ||
++	     info->drm_format == DRM_FORMAT_NV24 ||
+ 	     info->drm_format == DRM_FORMAT_P010) &&
+ 	    modifier == DRM_FORMAT_MOD_LINEAR) {
+ 		bool p010 = info->drm_format == DRM_FORMAT_P010;
+diff --git c/src/v4l2_request.h w/src/v4l2_request.h
+index 9a3cfbc..90d6d2f 100644
+--- c/src/v4l2_request.h
++++ w/src/v4l2_request.h
+@@ -207,6 +207,9 @@ struct v4l2r_decoder {
+ 	 * rejects it at decode time, so probe it up front and gate Main10. */
+ 	bool hevc_10bit;
+ 	bool h264_10bit;
++	/* avd-hevc444: whether this decoder accepts an 8-bit 4:4:4 HEVC SPS
++	 * and so can produce NV24 (gates VAProfileHEVCMain444). */
++	bool hevc_444;
+ };
+ 
+ /*

@@ -1,0 +1,76 @@
+--- a/libavcodec/vaapi_decode.c
++++ b/libavcodec/vaapi_decode.c
+@@ -30,6 +30,11 @@
+ #include "vaapi_decode.h"
+ #include "vaapi_hevc.h"
+ 
++/* Local VA P210 extension shared with the request driver. */
++#ifndef VA_FOURCC_P210
++#define VA_FOURCC_P210 VA_FOURCC('P', '2', '1', '0')
++#endif
++
+ 
+ int ff_vaapi_decode_make_param_buffer(AVCodecContext *avctx,
+                                       VAAPIDecodePicture *pic,
+@@ -295,6 +300,7 @@
+     MAP(YV16, YUV422P),
+ #endif
+     MAP(YUY2, YUYV422),
++    MAP(P210,    P210),
+ #ifdef VA_FOURCC_Y210
+     MAP(Y210,    Y210),
+ #endif
+@@ -385,6 +391,9 @@
+ 
+         best_format = av_find_best_pix_fmt_of_2(format, best_format,
+                                                 source_format, 0, NULL);
++        if (format == AV_PIX_FMT_P210 &&
++            (source_format == AV_PIX_FMT_YUV422P10 || source_format == AV_PIX_FMT_P210))
++            best_format = format;
+         if (format == best_format)
+             best_fourcc = fourcc;
+     }
+@@ -437,6 +446,10 @@
+     MAP(H264,        H264_HIGH_10_INTRA,
+                                       H264High10  ),
+     MAP(H264,        H264_HIGH_10,    H264High10  ),
++#endif
++#if VA_CHECK_VERSION(1, 24, 0)
++    MAP(H264,        H264_HIGH_422,   H264High422 ),
++    MAP(H264,        H264_HIGH_422_INTRA, H264High422 ),
+ #endif
+     MAP(H264,        H264_CONSTRAINED_BASELINE,
+                            H264ConstrainedBaseline),
+--- a/libavutil/hwcontext_vaapi.c
++++ b/libavutil/hwcontext_vaapi.c
+@@ -53,6 +53,10 @@
+ #include "buffer.h"
+ #include "common.h"
+ #include "hwcontext.h"
++
++#ifndef VA_FOURCC_P210
++#define VA_FOURCC_P210 VA_FOURCC('P', '2', '1', '0')
++#endif
+ #include "hwcontext_drm.h"
+ #include "hwcontext_internal.h"
+ #include "hwcontext_vaapi.h"
+@@ -139,6 +143,7 @@
+ #endif
+     MAP(UYVY, YUV422,  UYVY422, 0),
+     MAP(YUY2, YUV422,  YUYV422, 0),
++    MAP(P210, YUV422_10,  P210, 0),
+ #ifdef VA_FOURCC_Y210
+     MAP(Y210, YUV422_10,  Y210, 0),
+ #endif
+@@ -1063,6 +1068,11 @@
+     DRM_MAP(NV12, 2, DRM_FORMAT_R8,  DRM_FORMAT_GR88),
+ #endif
+     DRM_MAP(NV12, 1, DRM_FORMAT_NV12),
++#if defined(DRM_FORMAT_P210)
++    DRM_MAP(P210, 1, DRM_FORMAT_P210),
++    DRM_MAP(P210, 2, DRM_FORMAT_R16, DRM_FORMAT_GR1616),
++    DRM_MAP(P210, 2, DRM_FORMAT_R16, DRM_FORMAT_RG1616),
++#endif
+ #if defined(VA_FOURCC_P010) && defined(DRM_FORMAT_R16)
+     DRM_MAP(P010, 2, DRM_FORMAT_R16, DRM_FORMAT_RG1616),
+ #endif

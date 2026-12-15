@@ -1,0 +1,108 @@
+--- a/libavcodec/v4l2_m2m.c
++++ b/libavcodec/v4l2_m2m.c
+@@ -23,6 +23,7 @@
+ 
+ #include <linux/videodev2.h>
+ #include <sys/ioctl.h>
++#include <sys/file.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+ #include <dirent.h>
+@@ -217,16 +218,45 @@
+     }
+ }
+ 
+-static av_cold int v4l2_configure_contexts(V4L2m2mContext *s)
++static av_cold int v4l2_reserve_encoder(V4L2m2mContext *s)
++{
++    struct v4l2_capability cap = { 0 };
++
++    if (!av_codec_is_encoder(s->avctx->codec))
++        return 0;
++
++    if (ioctl(s->fd, VIDIOC_QUERYCAP, &cap) < 0)
++        return AVERROR(errno);
++
++    if (strcmp((const char *)cap.card, "Apple AVE video encoder") &&
++        strcmp((const char *)cap.card, "Apple ProRes encoder") &&
++        strcmp((const char *)cap.card, "Apple JPEG encoder"))
++        return 0;
++
++    if (flock(s->fd, LOCK_EX | LOCK_NB) < 0)
++        return AVERROR(errno);
++
++    return 0;
++}
++
++static av_cold int v4l2_configure_contexts(V4L2m2mContext *s, int *busy)
+ {
+     void *log_ctx = s->avctx;
+     int ret;
+     struct v4l2_format ofmt, cfmt;
+     uint32_t device_caps;
+ 
+-    s->fd = open(s->devname, O_RDWR | O_NONBLOCK, 0);
++    *busy = 0;
++
++    s->fd = open(s->devname, O_RDWR | O_NONBLOCK, 0);
+     if (s->fd < 0)
+         return AVERROR(errno);
++
++    ret = fcntl(s->fd, F_SETFD, FD_CLOEXEC) < 0 ? AVERROR(errno) : v4l2_reserve_encoder(s);
++    if (ret < 0) {
++        *busy = ret == AVERROR(EWOULDBLOCK);
++        goto error;
++    }
+ 
+     ret = v4l2_prepare_contexts(s, 0, &device_caps);
+     if (ret < 0)
+@@ -393,6 +423,7 @@
+ av_cold int ff_v4l2_m2m_codec_init(V4L2m2mPriv *priv)
+ {
+     int ret = AVERROR(EINVAL);
++    int busy = 0, busy_seen = 0;
+     struct dirent *entry;
+     DIR *dirp;
+ 
+@@ -410,11 +441,29 @@
+         snprintf(s->devname, sizeof(s->devname), "/dev/%s", entry->d_name);
+         av_log(s->avctx, AV_LOG_DEBUG, "probing device %s\n", s->devname);
+         ret = v4l2_probe_driver(s);
++        if (ret)
++            continue;
++
++        ret = v4l2_configure_contexts(s, &busy);
++        if (busy) {
++            busy_seen = 1;
++            av_log(s->avctx, AV_LOG_INFO,
++                   "Encoder %s reserved, trying another device\n",
++                   s->devname);
++            continue;
++        }
++
++        closedir(dirp);
+         if (!ret)
+-            break;
++            av_log(s->avctx, AV_LOG_INFO,
++                   "Using device %s\n", s->devname);
++        return ret;
+     }
+ 
+     closedir(dirp);
++
++    if (busy_seen)
++        ret = AVERROR(EBUSY);
+ 
+     if (ret) {
+         av_log(s->avctx, AV_LOG_ERROR, "Could not find a valid device\n");
+@@ -423,9 +472,7 @@
+         return ret;
+     }
+ 
+-    av_log(s->avctx, AV_LOG_INFO, "Using device %s\n", s->devname);
+-
+-    return v4l2_configure_contexts(s);
++    return ret;
+ }
+ 
+ int ff_v4l2_m2m_create_context(V4L2m2mPriv *priv, V4L2m2mContext **s)

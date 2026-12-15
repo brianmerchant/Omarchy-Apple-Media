@@ -1,0 +1,185 @@
+--- a/libavcodec/v4l2_m2m_enc.c
++++ b/libavcodec/v4l2_m2m_enc.c
+@@ -26,6 +26,7 @@
+ #include <search.h>
+ #include <poll.h>
+ #include <pthread.h>
++#include <stdlib.h>
+ #include "libavutil/mem.h"
+ #include "libavutil/time.h"
+ #include "encode.h"
+@@ -584,14 +585,14 @@
+     V4L2m2mContext *ctx;
+     AVPacket *capture;
+     pthread_t thread;
+-    int started, id;
++    int started, id, peak_inflight;
+     int64_t frames, submit_us, wait_us, copy_us;
+ } AppleProresWorker;
+ 
+ typedef struct AppleProres {
+     pthread_mutex_t lock;
+     pthread_cond_t ready;
+-    int lock_init, cond_init, stop, error;
++    int lock_init, cond_init, stop, error, depth;
+     AppleProresSlot slots[APPLE_DUAL_WINDOW];
+     AppleProresWorker workers[2];
+ } AppleProres;
+@@ -626,12 +627,11 @@
+     }
+ }
+ 
+-static int apple_prores_encode(AppleProresWorker *w, AppleProresSlot *slot,
++static int apple_prores_submit(AppleProresWorker *w, AppleProresSlot *slot,
+                                int64_t index)
+ {
+     V4L2m2mContext *s = w->ctx;
+     AVFrame *f = slot->frame;
+-    AVPacket *in = w->capture, *out = slot->packet;
+     int64_t start = av_gettime_relative();
+     int64_t deadline = start + APPLE_DUAL_TIMEOUT_US;
+     int64_t pts = f->pts;
+@@ -657,8 +657,20 @@
+             return ret;
+     }
+     w->submit_us += av_gettime_relative() - start;
+-    start = av_gettime_relative();
+-    deadline = start + APPLE_DUAL_TIMEOUT_US;
++    return 0;
++}
++
++static int apple_prores_take(AppleProresWorker *w,
++                             AppleProresSlot *slot, int64_t index)
++{
++    V4L2m2mContext *s = w->ctx;
++    AVFrame *f = slot->frame;
++    AVPacket *in = w->capture, *out = slot->packet;
++    int64_t pts = f->pts;
++    int64_t start = av_gettime_relative();
++    int64_t deadline = start + APPLE_DUAL_TIMEOUT_US;
++    int ret;
++
+     for (;;) {
+         ret = ff_v4l2_context_dequeue_packet_timeout(&s->capture, in, 0);
+         if (ret != AVERROR(EAGAIN))
+@@ -712,38 +724,68 @@
+ {
+     AppleProresWorker *w = opaque;
+     AppleProres *p = w->pool;
+-    int64_t index = w->id;
++    uint64_t next_submit = w->id;
++    uint64_t next_take = w->id;
++    int inflight = 0;
+ 
+     for (;;) {
+-        AppleProresSlot *slot = &p->slots[index % APPLE_DUAL_WINDOW];
+-        int ret;
++        AppleProresSlot *slot;
++        int submit, ret;
+ 
+         pthread_mutex_lock(&p->lock);
+-        while (!p->stop && !p->error && slot->state != APPLE_PRORES_QUEUED)
++
++        slot = &p->slots[next_submit % APPLE_DUAL_WINDOW];
++
++        while (!p->stop && !p->error && !inflight &&
++               slot->state != APPLE_PRORES_QUEUED)
+             pthread_cond_wait(&p->ready, &p->lock);
++
+         if (p->stop || p->error) {
+             pthread_mutex_unlock(&p->lock);
+             break;
+         }
+-        slot->state = APPLE_PRORES_WORKING;
++
++        submit = inflight < p->depth &&
++                 slot->state == APPLE_PRORES_QUEUED;
++
++        if (submit)
++            slot->state = APPLE_PRORES_WORKING;
++        else
++            slot = &p->slots[next_take % APPLE_DUAL_WINDOW];
++
+         pthread_mutex_unlock(&p->lock);
+ 
+-        ret = apple_prores_encode(w, slot, index);
+-        av_frame_unref(slot->frame);
++        if (submit) {
++            ret = apple_prores_submit(w, slot, next_submit);
++            if (ret >= 0) {
++                next_submit += 2;
++                inflight++;
++                w->peak_inflight = FFMAX(w->peak_inflight, inflight);
++                continue;
++            }
++        } else {
++            ret = apple_prores_take(w, slot, next_take);
++            av_frame_unref(slot->frame);
++        }
+ 
+         pthread_mutex_lock(&p->lock);
++
+         if (ret < 0) {
+             if (!p->error && !p->stop)
+                 p->error = ret;
+         } else {
++            next_take += 2;
++            inflight--;
+             slot->state = APPLE_PRORES_READY;
+         }
++
+         pthread_cond_broadcast(&p->ready);
+         pthread_mutex_unlock(&p->lock);
+-        if (ret < 0 || index > INT64_MAX - 2)
++
++        if (ret < 0)
+             break;
+-        index += 2;
+-    }
++    }
++
+     return NULL;
+ }
+ 
+@@ -764,6 +806,9 @@
+         if (w->started) {
+             pthread_join(w->thread, NULL);
+             av_log(avctx, AV_LOG_INFO,
++                   "Apple ProRes worker %d: peak inflight=%d\n",
++                   i, w->peak_inflight);
++            av_log(avctx, AV_LOG_INFO,
+                    "Apple ProRes worker %d: frames=%" PRId64 " submit=%.3fs wait=%.3fs copy=%.3fs\n",
+                    i, w->frames, w->submit_us / 1000000.0,
+                    w->wait_us / 1000000.0, w->copy_us / 1000000.0);
+@@ -789,6 +834,21 @@
+     if (!p)
+         return AVERROR(ENOMEM);
+     d->prores = p;
++    p->depth = 1;
++    {
++        const char *depth = getenv("OMARCHY_PRORES_DEPTH");
++
++        if (depth) {
++            if (!strcmp(depth, "2"))
++                p->depth = 2;
++            else if (!strcmp(depth, "4"))
++                p->depth = 4;
++            else if (strcmp(depth, "1"))
++                return AVERROR(EINVAL);
++        }
++    }
++    av_log(avctx, AV_LOG_INFO,
++           "Apple ProRes: pipeline depth %d\n", p->depth);
+     ret = pthread_mutex_init(&p->lock, NULL);
+     if (ret)
+         return AVERROR(ret);
+@@ -808,6 +868,9 @@
+         w->pool = p;
+         w->id = i;
+         w->ctx = apple_dual_lane(priv, i);
++        if (w->ctx->output.num_buffers < p->depth ||
++            w->ctx->capture.num_buffers < p->depth)
++            return AVERROR(EINVAL);
+         w->capture = av_packet_alloc();
+         if (!w->capture)
+             return AVERROR(ENOMEM);

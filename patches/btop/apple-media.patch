@@ -1,0 +1,1278 @@
+diff --git c/src/btop.cpp w/src/btop.cpp
+index 01e20d9..e0a96aa 100644
+--- c/src/btop.cpp
++++ w/src/btop.cpp
+@@ -517,8 +517,11 @@ namespace Runner {
+ 
+ 				vector<unsigned int> gpu_panels = {};
+ 				for (auto& box : conf.boxes)
+-					if (box.starts_with("gpu"))
+-						gpu_panels.push_back(box.back()-'0');
++					if (box.starts_with("gpu") &&
++                        v_contains(
++                            Gpu::shown_panels,
++                            box.back()-'0'))
++                        gpu_panels.push_back(box.back()-'0');
+ 
+ 				vector<Gpu::gpu_info> gpus;
+ 				if (gpu_in_cpu_panel or not gpu_panels.empty()) {
+@@ -573,8 +576,19 @@ namespace Runner {
+ 
+ 						//? Draw box
+ 						if (not pause_output)
+-							for (unsigned long i = 0; i < gpu_panels.size(); ++i)
+-								output += Gpu::draw(gpus_ref[gpu_panels[i]], i, conf.force_redraw, conf.no_update);
++							for (unsigned long i = 0;
++                                 i < Gpu::shown_panels.size(); ++i) {
++                                const auto panel =
++                                    Gpu::shown_panels[i];
++
++                                if (v_contains(
++                                    gpu_panels,
++                                    static_cast<unsigned int>(panel)))
++                                    output += Gpu::draw(
++                                        gpus_ref[panel], i,
++                                        conf.force_redraw,
++                                        conf.no_update);
++                            }
+ 
+ 						if (Global::debug) debug_timer("gpu", draw_done);
+ 					}
+@@ -583,7 +597,13 @@ namespace Runner {
+ 					}
+ 				}
+ 			#endif
+-				//? MEM
++				#ifdef __linux__
++                if (AppleMedia::shown && !pause_output &&
++                    v_contains(conf.boxes, "media")) {
++                    output += AppleMedia::draw();
++                }
++#endif
++                //? MEM
+ 				if (v_contains(conf.boxes, "mem")) {
+ 					try {
+ 						if (Global::debug) debug_timer("mem", collect_begin);
+diff --git c/src/btop_config.cpp w/src/btop_config.cpp
+index 3f0b0b0..328fe90 100644
+--- c/src/btop_config.cpp
++++ w/src/btop_config.cpp
+@@ -54,6 +54,10 @@ const vector<string> Config::valid_boxes = {
+ #ifdef GPU_SUPPORT
+ 	,"gpu0", "gpu1", "gpu2", "gpu3", "gpu4", "gpu5"
+ #endif
++
++#ifdef __linux__
++    ,"media"
++#endif
+ };
+ const vector<string> Config::temp_scales = { "celsius", "fahrenheit", "kelvin", "rankine" };
+ #ifdef __linux__
+diff --git c/src/btop_draw.cpp w/src/btop_draw.cpp
+index 1c3b1bc..12a47c9 100644
+--- c/src/btop_draw.cpp
++++ w/src/btop_draw.cpp
+@@ -1,3 +1,12 @@
++
++#ifdef __linux__
++#include <fstream>
++#include <sstream>
++#include <ctime>
++#include <cmath>
++#include <algorithm>
++#endif
++
+ /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
+ 
+    Licensed under the Apache License, Version 2.0 (the "License");
+@@ -1165,7 +1174,7 @@ namespace Gpu {
+ 					* (1 + 2*(gpu.supported_functions.mem_total and gpu.supported_functions.mem_used) + 2*gpu.supported_functions.mem_utilization);
+ 
+ 				//? Used graph, memory section header, total vram
+-				out += Theme::c("div_line") + Symbols::div_left + Symbols::h_line + Symbols::title_left + Fx::b + Theme::c("title") + "vram" + Theme::c("div_line") + Fx::ub + Symbols::title_right
++				out += Theme::c("div_line") + Symbols::div_left + Symbols::h_line + Symbols::title_left + Fx::b + Theme::c("title") + (gpu_names[index].starts_with("Apple AGX") ? "umem" : "vram") + Theme::c("div_line") + Fx::ub + Symbols::title_right
+ 					+  Symbols::h_line*(b_width/2-8) + Symbols::div_up + Mv::d(offset)+Mv::l(1) + Symbols::div_down + Mv::l(1)+Mv::u(1) + (Symbols::v_line + Mv::l(1)+Mv::u(1))*(offset-1) + Symbols::div_up
+ 					+  Symbols::h_line + Theme::c("title") + "Used:" + Theme::c("div_line")
+ 					+  Symbols::h_line*(b_width/2+b_width%2-9-used_memory_string.size()) + Theme::c("title") + used_memory_string + Theme::c("div_line") + Symbols::h_line + Symbols::div_right
+@@ -1188,8 +1197,8 @@ namespace Gpu {
+ 			} else {
+ 				out += Theme::c("main_fg") + Mv::r(1);
+ 				if (gpu.supported_functions.mem_total)
+-					out += "VRAM total:" + rjust(floating_humanizer(gpu.mem_total), b_width/(1 + gpu.supported_functions.mem_clock)-14);
+-				else out += "VRAM usage:" + rjust(floating_humanizer(gpu.mem_used), b_width/(1 + gpu.supported_functions.mem_clock)-14);
++					out += string(gpu_names[index].starts_with("Apple AGX") ? "RAM budget:" : "VRAM total:") + rjust(floating_humanizer(gpu.mem_total), b_width/(1 + gpu.supported_functions.mem_clock)-14);
++				else out += string(gpu_names[index].starts_with("Apple AGX") ? "GPU memory:" : "VRAM usage:") + rjust(floating_humanizer(gpu.mem_used), b_width/(1 + gpu.supported_functions.mem_clock)-14);
+ 
+ 				if (gpu.supported_functions.mem_clock)
+ 					out += "   VRAM clock:" + rjust(to_string(gpu.mem_clock_speed) + " MHz", b_width/2-13);
+@@ -1219,6 +1228,256 @@ namespace Gpu {
+ }
+ #endif
+ 
++
++#ifdef __linux__
++namespace AppleMedia {
++    bool shown = false;
++    int y = 1, width = 80, height = 8;
++
++    struct Reading {
++        std::string name;
++        double rate;
++        double residency;
++        std::string state;
++        long long last;
++        long long errors;
++    };
++
++    static std::unordered_map<
++        std::string, std::deque<double>
++    > history;
++
++    static long long previous_stamp = 0;
++
++    std::string draw() {
++        if (!shown || Runner::stopping)
++            return "";
++
++        auto out = Draw::createBox(
++            1, y, width, height,
++            Theme::c("cpu_box"),
++            true, "media [F6]");
++
++        std::ifstream file(
++            "/run/btop-apple-media/telemetry");
++
++        std::string version;
++        long long stamp = 0, lost = -1;
++
++        struct timespec now{};
++        clock_gettime(CLOCK_MONOTONIC, &now);
++
++        const long long now_ns =
++            now.tv_sec * 1000000000LL + now.tv_nsec;
++
++        if (!(file >> version >> stamp >> lost) ||
++            version != "v1" ||
++            stamp <= 0 ||
++            stamp > now_ns ||
++            now_ns - stamp > 4000000000LL) {
++
++            history.clear();
++            previous_stamp = 0;
++
++            return out + Mv::to(y+1, 2)
++                + Theme::c("inactive_fg")
++                + "Media telemetry offline"
++                + Fx::reset;
++        }
++
++        std::vector<Reading> readings;
++        Reading r;
++
++        while (readings.size() < 32 &&
++               file >> r.name >> r.rate >>
++               r.residency >> r.state >>
++               r.last >> r.errors) {
++
++            if (r.name.size() > 7 ||
++                r.name.find_first_not_of(
++                    "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
++                    "abcdefghijklmnopqrstuvwxyz0123456789"
++                ) != std::string::npos ||
++                !std::isfinite(r.rate) ||
++                !std::isfinite(r.residency) ||
++                r.rate < 0 || r.rate > 1e9 ||
++                r.residency < 0 ||
++                r.residency > 100)
++                continue;
++
++            readings.push_back(r);
++        }
++
++        const std::vector<std::string> order = {
++            "AVE0", "AVE1",
++            "ProRes0", "ProRes1",
++            "JPEG0", "JPEG1",
++            "Scaler0", "Scaler1",
++            "AVD0", "ISP0"
++        };
++
++        std::stable_sort(
++            readings.begin(), readings.end(),
++            [&](const Reading& a, const Reading& b) {
++                return std::find(
++                    order.begin(), order.end(), a.name)
++                    <
++                    std::find(
++                        order.begin(), order.end(), b.name);
++            });
++
++        if (lost != 0 ||
++            stamp < previous_stamp ||
++            stamp - previous_stamp > 6000000000LL)
++            history.clear();
++
++        if (lost == 0 && stamp != previous_stamp) {
++            for (const auto& e : readings) {
++                auto& h = history[e.name];
++                h.push_back(e.rate);
++
++                while (h.size() > 240)
++                    h.pop_front();
++            }
++        }
++
++        previous_stamp = stamp;
++
++        std::string heading = lost == 0
++            ? "buf/s | %on | A/S | history (auto-scale)"
++            : "Trace loss/unknown: throughput unavailable";
++
++        if (readings.size() > 10)
++            heading += fmt::format(
++                " +{} hidden", readings.size()-10);
++
++        out += Mv::to(y+1, 2)
++            + Theme::c("title") + heading;
++
++
++        if (height < min_height) {
++            const int columns = 5;
++            const int cell = (width-2)/columns;
++
++            std::string title = lost == 0
++                ? "Media: buf/s | A/S (compact)"
++                : "Media: trace loss/unknown";
++
++            if (readings.size() > 10)
++                title += fmt::format(
++                    " +{} hidden", readings.size()-10);
++
++            title.resize(width-2, ' ');
++
++            out += Mv::to(y+1, 2)
++                + Theme::c("title") + title;
++
++            for (size_t i = 0;
++                 i < readings.size() && i < 10; ++i) {
++
++                const auto& e = readings[i];
++
++                const char state =
++                    e.state == "active" ? 'A' :
++                    e.state == "suspended" ? 'S' : '?';
++
++                const std::string rate =
++                    lost != 0 ? "?" :
++                    e.rate >= 999.95 ? "999+" :
++                    fmt::format("{:.1f}", e.rate);
++
++                out += Mv::to(
++                    y+2+static_cast<int>(i/columns),
++                    2+static_cast<int>(i%columns)*cell)
++                    + Fx::ub
++                    + Theme::c(
++                        state == 'A' || e.rate > 0
++                        ? "main_fg" : "inactive_fg")
++                    + fmt::format(
++                        "{:<7} {:>5}{}",
++                        e.name, rate, state);
++            }
++
++            return out + Fx::reset;
++        }
++
++        const int cell = (width-3)/2;
++        const int graph_width = cell-21;
++
++        const std::array<std::string_view, 9> unicode = {
++            "·", "▁", "▂", "▃", "▄",
++            "▅", "▆", "▇", "█"
++        };
++
++        const std::array<std::string_view, 9> ascii = {
++            ".", ".", ":", "-", "=",
++            "+", "*", "#", "@"
++        };
++
++        const auto& glyphs =
++            Config::getB("tty_mode") ? ascii : unicode;
++
++        for (size_t i = 0;
++             i < readings.size() && i < 10; ++i) {
++
++            const auto& e = readings[i];
++
++            const char state =
++                e.state == "active" ? 'A' :
++                e.state == "suspended" ? 'S' : '?';
++
++            const std::string rate =
++                lost != 0 ? "?" :
++                e.rate >= 9999.95 ? "9999+" :
++                fmt::format("{:.1f}", e.rate);
++
++            std::string graph;
++
++            if (lost == 0) {
++                const auto& h = history[e.name];
++
++                const double scale = h.empty()
++                    ? 60.0
++                    : std::max(60.0, *std::max_element(
++                        h.begin(), h.end()));
++
++                const int count = std::min(
++                    graph_width, static_cast<int>(h.size()));
++
++                graph.assign(graph_width-count, ' ');
++
++                for (int j = 0; j < count; ++j) {
++                    const double value =
++                        h[h.size()-count+j];
++
++                    const int level = std::clamp(
++                        static_cast<int>(
++                            std::ceil(value/scale*8)),
++                        0, 8);
++
++                    graph += glyphs[level];
++                }
++            }
++
++            out += Mv::to(
++                y+2+static_cast<int>(i/2),
++                2+static_cast<int>(i%2)*(cell+1))
++                + Fx::ub
++                + Theme::c(
++                    state == 'A' || e.rate > 0
++                    ? "main_fg" : "inactive_fg")
++                + fmt::format(
++                    "{:<7} {:>6} {:>3}%{} ",
++                    e.name, rate,
++                    std::llround(e.residency), state)
++                + graph;
++        }
++
++        return out + Fx::reset;
++    }
++}
++#endif
++
+ namespace Mem {
+ 	int width_p = 45, height_p = 40;
+ 	int min_width = 36, min_height = 10;
+@@ -2249,6 +2508,73 @@ namespace Draw {
+ 		atomic_wait(Runner::active);
+ 		Config::unlock();
+ 		auto boxes = Config::getS("shown_boxes");
++        int layout_height = Term::height;
++
++#ifdef __linux__
++
++        const bool media_requested =
++            boxes.contains("media");
++
++        AppleMedia::shown = false;
++
++        if (media_requested) {
++            std::istringstream input(boxes);
++            std::string token;
++            boxes.clear();
++
++            while (input >> token) {
++                if (token == "media")
++                    continue;
++
++                if (!boxes.empty())
++                    boxes += ' ';
++
++                boxes += token;
++            }
++        }
++
++        const auto requested_boxes = boxes;
++
++        boxes = Term::layout_boxes(boxes);
++
++        if (media_requested &&
++            Term::width >= AppleMedia::min_width) {
++
++            AppleMedia::width = Term::width;
++
++            if (boxes.empty()) {
++                AppleMedia::shown = true;
++                AppleMedia::height = Term::height;
++                AppleMedia::y = 1;
++            }
++            else if (boxes == requested_boxes) {
++                const auto required =
++                    Term::base_min_size(boxes);
++
++                const int spare =
++                    Term::height - required[1];
++
++                int media_height = 0;
++
++                if (spare >= AppleMedia::min_height)
++                    media_height =
++                        AppleMedia::min_height;
++                else if (
++                    spare >= AppleMedia::compact_height)
++                    media_height =
++                        AppleMedia::compact_height;
++
++                if (media_height > 0) {
++                    AppleMedia::shown = true;
++                    AppleMedia::height = media_height;
++
++                    layout_height -= media_height;
++
++                    AppleMedia::y = layout_height + 1;
++                }
++            }
++        }
++#endif
+ 		auto cpu_bottom = Config::getB("cpu_bottom");
+ 		auto mem_below_net = Config::getB("mem_below_net");
+ 		auto proc_left = Config::getB("proc_left");
+@@ -2317,16 +2643,16 @@ namespace Draw {
+ 			width = round((double)Term::width * width_p / 100);
+ 		#ifdef GPU_SUPPORT
+ 			if (Gpu::shown != 0 and not (Mem::shown or Net::shown or Proc::shown)) {
+-				height = Term::height - Gpu::total_height - gpus_extra_height;
++				height = layout_height - Gpu::total_height - gpus_extra_height;
+ 			} else {
+-				height = max(8, (int)ceil((double)Term::height * (trim(boxes) == "cpu" ? 100 : height_p/(Gpu::shown+1) + (Gpu::shown != 0)*5) / 100));
++				height = max(8, (int)ceil((double)layout_height * (trim(boxes) == "cpu" ? 100 : height_p/(Gpu::shown+1) + (Gpu::shown != 0)*5) / 100));
+ 			}
+-			if (height <= Term::height-gpus_extra_height) height += gpus_extra_height;
++			if (height <= layout_height-gpus_extra_height) height += gpus_extra_height;
+ 		#else
+-			height = max(8, (int)ceil((double)Term::height * (trim(boxes) == "cpu" ? 100 : height_p) / 100));
++			height = max(8, (int)ceil((double)layout_height * (trim(boxes) == "cpu" ? 100 : height_p) / 100));
+ 		#endif
+ 			x = 1;
+-			y = cpu_bottom ? Term::height - height + 1 : 1;
++			y = cpu_bottom ? layout_height - height + 1 : 1;
+ 
+ 		#ifdef GPU_SUPPORT
+ 			b_columns = max(2, (int)ceil((double)(Shared::coreCount + 1) / (height - gpus_extra_height - 5)));
+@@ -2402,12 +2728,12 @@ namespace Draw {
+ 					else height = Cpu::height;
+ 				else
+ 					if (not (Mem::shown or Net::shown or Proc::shown))
+-						height = (Term::height - total_height) / (Gpu::shown - i) + (i == 0) * ((Term::height - total_height) % (Gpu::shown - i));
++						height = (layout_height - total_height) / (Gpu::shown - i) + (i == 0) * ((layout_height - total_height) % (Gpu::shown - i));
+ 					else
+-						height = max(min_height, (int)ceil((double)Term::height * height_p/Gpu::shown / 100));
++						height = max(min_height, (int)ceil((double)layout_height * height_p/Gpu::shown / 100));
+ 
+ 				b_height_vec[i] = gpu_b_height_offsets[shown_panels[i]] + 2;
+-				height += (height+Cpu::height == Term::height-1);
++				height += (height+Cpu::height == layout_height-1);
+ 				height = max(height, b_height_vec[i] + 2);
+ 				x_vec[i] = 1; y_vec[i] = 1 + total_height + (not Config::getB("cpu_bottom"))*Cpu::shown*Cpu::height;
+ 				box[i] = createBox(x_vec[i], y_vec[i], width, height, Theme::c("cpu_box"), true, std::string("gpu") + (char)(shown_panels[i]+'0'), "", (shown_panels[i]+5)%10); // TODO gpu_box
+@@ -2436,18 +2762,18 @@ namespace Draw {
+ 
+ 			width = round((double)Term::width * (Proc::shown ? width_p : 100) / 100);
+ 		#ifdef GPU_SUPPORT
+-			height = floor(static_cast<double>(Term::height) * (100 - Net::height_p * Net::shown*4 / ((Gpu::shown != 0 and Cpu::shown) + 4)) / 100) - Cpu::height - Gpu::total_height;
++			height = floor(static_cast<double>(layout_height) * (100 - Net::height_p * Net::shown*4 / ((Gpu::shown != 0 and Cpu::shown) + 4)) / 100) - Cpu::height - Gpu::total_height;
+ 		#else
+-			height = floor(static_cast<double>(Term::height) * (100 - Cpu::height_p * Cpu::shown - Net::height_p * Net::shown) / 100);
++			height = floor(static_cast<double>(layout_height) * (100 - Cpu::height_p * Cpu::shown - Net::height_p * Net::shown) / 100);
+ 		#endif
+ 			x = (proc_left and Proc::shown) ? Term::width - width + 1: 1;
+ 			if (mem_below_net and Net::shown)
+ 		#ifdef GPU_SUPPORT
+-				y = Term::height - height + 1 - (cpu_bottom ? Cpu::height : 0);
++				y = layout_height - height + 1 - (cpu_bottom ? Cpu::height : 0);
+ 			else
+ 				y = (cpu_bottom ? 1 : Cpu::height + 1) + Gpu::total_height;
+ 		#else
+-				y = Term::height - height + 1 - (cpu_bottom ? Cpu::height : 0);
++				y = layout_height - height + 1 - (cpu_bottom ? Cpu::height : 0);
+ 			else
+ 				y = cpu_bottom ? 1 : Cpu::height + 1;
+ 		#endif
+@@ -2500,9 +2826,9 @@ namespace Draw {
+ 			using namespace Net;
+ 			width = round((double)Term::width * (Proc::shown ? width_p : 100) / 100);
+ 		#ifdef GPU_SUPPORT
+-			height = Term::height - Cpu::height - Gpu::total_height - Mem::height;
++			height = layout_height - Cpu::height - Gpu::total_height - Mem::height;
+ 		#else
+-			height = Term::height - Cpu::height - Mem::height;
++			height = layout_height - Cpu::height - Mem::height;
+ 		#endif
+ 			x = (proc_left and Proc::shown) ? Term::width - width + 1 : 1;
+ 			if (mem_below_net and Mem::shown)
+@@ -2512,7 +2838,7 @@ namespace Draw {
+ 				y = cpu_bottom ? 1 : Cpu::height + 1;
+ 			#endif
+ 			else
+-				y = Term::height - height + 1 - (cpu_bottom ? Cpu::height : 0);
++				y = layout_height - height + 1 - (cpu_bottom ? Cpu::height : 0);
+ 
+ 			b_width = (width > 45) ? 27 : 19;
+ 			b_height = (height > 10) ? 9 : height - 2;
+@@ -2534,9 +2860,9 @@ namespace Draw {
+ 			using namespace Proc;
+ 			width = Term::width - (Mem::shown ? Mem::width : (Net::shown ? Net::width : 0));
+ 		#ifdef GPU_SUPPORT
+-			height = Term::height - Cpu::height - Gpu::total_height;
++			height = layout_height - Cpu::height - Gpu::total_height;
+ 		#else
+-			height = Term::height - Cpu::height;
++			height = layout_height - Cpu::height;
+ 		#endif
+ 			x = proc_left ? 1 : Term::width - width + 1;
+ 		#ifdef GPU_SUPPORT
+diff --git c/src/btop_draw.hpp w/src/btop_draw.hpp
+index c0468c7..066404b 100644
+--- c/src/btop_draw.hpp
++++ w/src/btop_draw.hpp
+@@ -139,3 +139,15 @@ namespace Proc {
+ 	extern std::unordered_map<size_t, Draw::Graph> p_graphs;
+ 	extern std::unordered_map<size_t, int> p_counters;
+ }
++
++
++#ifdef __linux__
++namespace AppleMedia {
++    inline constexpr int min_width = 80;
++    inline constexpr int min_height = 8;
++    inline constexpr int compact_height = 5;
++    extern bool shown;
++    extern int y, width, height;
++    std::string draw();
++}
++#endif
+diff --git c/src/btop_input.cpp w/src/btop_input.cpp
+index 4c77b71..dcc5c5d 100644
+--- c/src/btop_input.cpp
++++ w/src/btop_input.cpp
+@@ -236,7 +236,23 @@ namespace Input {
+ 					Menu::show(Menu::Menus::Options);
+ 					return;
+ 				}
+-				else if (key.size() == 1 and isint(key)) {
++				#ifdef __linux__
++                else if (key == "f6") {
++                    atomic_wait(Runner::active);
++
++                    if (!Config::toggle_box("media")) {
++                        Menu::show(Menu::Menus::SizeError);
++                        return;
++                    }
++
++                    Config::current_preset.reset();
++                    Draw::calcSizes();
++                    Draw::update_clock(true);
++                    Runner::run("all", false, true);
++                    return;
++                }
++#endif
++                else if (key.size() == 1 and isint(key)) {
+ 					auto intKey = std::atoi(key.data());
+ 				#ifdef GPU_SUPPORT
+ 					static const array<string, 10> boxes = {"gpu5", "cpu", "mem", "net", "proc", "gpu0", "gpu1", "gpu2", "gpu3", "gpu4"};
+diff --git c/src/btop_tools.cpp w/src/btop_tools.cpp
+index f0e0de6..6ecc3a3 100644
+--- c/src/btop_tools.cpp
++++ w/src/btop_tools.cpp
+@@ -37,6 +37,7 @@ tab-size = 4
+ #include "btop_shared.hpp"
+ #include "btop_tools.hpp"
+ #include "btop_config.hpp"
++#include "btop_draw.hpp"
+ 
+ using std::cout;
+ using std::floor;
+@@ -116,7 +117,7 @@ namespace Term {
+ 		return false;
+ 	}
+ 
+-	auto get_min_size(const string& boxes) -> array<int, 2> {
++	auto base_min_size(const string& boxes) -> array<int, 2> {
+         bool cpu = boxes.find("cpu") != string::npos;
+         bool mem = boxes.find("mem") != string::npos;
+         bool net = boxes.find("net") != string::npos;
+@@ -144,10 +145,93 @@ namespace Term {
+ 			height += Gpu::gpu_b_height_offsets[i] + 4;
+ 	#endif
+ 
+-		return { width, height };
++
++        return { width, height };
+ 	}
+ 
+-	bool init() {
++
++    static string without_media(const string& boxes) {
++        std::istringstream input(boxes);
++        string token, result;
++
++        while (input >> token) {
++            if (token == "media")
++                continue;
++
++            if (!result.empty())
++                result += ' ';
++
++            result += token;
++        }
++
++        return result;
++    }
++
++    static string without_apple_gpu(const string& boxes) {
++#if defined(__linux__) && defined(GPU_SUPPORT)
++        if (!boxes.contains("cpu"))
++            return boxes;
++
++        std::istringstream input(boxes);
++        string token, result;
++
++        while (input >> token) {
++            if (token.size() == 4 &&
++                token.starts_with("gpu") &&
++                token[3] >= '0' && token[3] <= '5') {
++
++                const auto index =
++                    static_cast<size_t>(token[3]-'0');
++
++                if (index < Gpu::gpu_names.size() &&
++                    Gpu::gpu_names[index]
++                        .starts_with("Apple AGX"))
++                    continue;
++            }
++
++            if (!result.empty())
++                result += ' ';
++
++            result += token;
++        }
++
++        return result;
++#else
++        return boxes;
++#endif
++    }
++
++    string layout_boxes(const string& boxes) {
++        const auto required = base_min_size(boxes);
++
++        if (width >= required[0] &&
++            height >= required[1])
++            return boxes;
++
++        return without_apple_gpu(boxes);
++    }
++
++    auto get_min_size(const string& boxes)
++        -> array<int, 2> {
++
++#ifdef __linux__
++        const auto standard = without_media(boxes);
++
++        if (standard.empty() &&
++            boxes.contains("media"))
++            return {
++                AppleMedia::min_width,
++                AppleMedia::compact_height
++            };
++
++        return base_min_size(
++            without_apple_gpu(standard));
++#else
++        return base_min_size(boxes);
++#endif
++    }
++
++    bool init() {
+ 		if (not initialized) {
+ 			initialized = (bool)isatty(STDIN_FILENO);
+ 			if (initialized) {
+diff --git c/src/btop_tools.hpp w/src/btop_tools.hpp
+index 3249e8f..ee95e09 100644
+--- c/src/btop_tools.hpp
++++ w/src/btop_tools.hpp
+@@ -464,3 +464,11 @@ namespace Tools {
+ 	};
+ 
+ }
++
++
++namespace Term {
++    std::array<int, 2> base_min_size(
++        const std::string& boxes);
++    std::string layout_boxes(
++        const std::string& boxes);
++}
+diff --git c/src/linux/apple_agx.inc w/src/linux/apple_agx.inc
+new file mode 100644
+index 0000000..58cef9b
+--- /dev/null
++++ w/src/linux/apple_agx.inc
+@@ -0,0 +1,362 @@
++// Apple AGX GPU telemetry via Aurora Linux sysfs.
++
++namespace AppleAgx {
++
++    using Values = std::unordered_map<std::string, uint64_t>;
++    using Clock = std::chrono::steady_clock;
++
++    struct Device {
++        std::filesystem::path path;
++        uint64_t previous_busy = 0;
++        Clock::time_point previous_time{};
++        bool baseline = false;
++    };
++
++    static std::vector<Device> devices;
++    static size_t offset = 0;
++
++    static std::vector<std::filesystem::path> temp_sensors;
++
++    static void discover_temperatures()
++    {
++        temp_sensors.clear();
++        std::error_code ec;
++
++        for (const auto& hw :
++             std::filesystem::directory_iterator(
++                 "/sys/class/hwmon", ec)) {
++
++            std::ifstream namefile(hw.path() / "name");
++            std::string name;
++            std::getline(namefile, name);
++
++            if (name != "macsmc_hwmon")
++                continue;
++
++            std::error_code inner_ec;
++
++            for (const auto& entry :
++                 std::filesystem::directory_iterator(
++                     hw.path(), inner_ec)) {
++
++                auto filename =
++                    entry.path().filename().string();
++
++                if (!filename.starts_with("temp") ||
++                    !filename.ends_with("_label"))
++                    continue;
++
++                std::ifstream label(entry.path());
++                std::string sensor;
++                std::getline(label, sensor);
++
++                if (!sensor.starts_with("GPU "))
++                    continue;
++
++                auto input = hw.path() /
++                    (filename.substr(
++                        0, filename.size() - 6)
++                        + "_input");
++
++                std::ifstream value(input);
++                long long reading;
++
++                if (value >> reading) {
++                    temp_sensors.push_back(input);
++
++                    Logger::info(
++                        "Apple GPU temperature: {}",
++                        sensor);
++                }
++            }
++        }
++    }
++
++    static long long gpu_temperature()
++    {
++        long long hottest = -1;
++
++        for (const auto& path : temp_sensors) {
++            std::ifstream file(path);
++            long long millidegrees;
++
++            if (file >> millidegrees &&
++                millidegrees > 0 &&
++                millidegrees < 150000) {
++
++                hottest = std::max(
++                    hottest, millidegrees);
++            }
++        }
++
++        return hottest < 0
++            ? -1
++            : std::llround(hottest / 1000.0);
++    }
++
++
++    static Values read_values(
++        const std::filesystem::path& path)
++    {
++        Values result;
++        std::ifstream file(path);
++        std::string line;
++
++        while (std::getline(file, line)) {
++            std::istringstream row(line);
++            std::string key, value;
++
++            if (!(row >> key >> value))
++                continue;
++
++            uint64_t number = 0;
++
++            auto parsed = std::from_chars(
++                value.data(),
++                value.data() + value.size(),
++                number);
++
++            if (parsed.ec == std::errc{} &&
++                parsed.ptr == value.data() + value.size())
++                result[key] = number;
++        }
++
++        return result;
++    }
++
++    static long long percent(double value)
++    {
++        return std::llround(
++            std::clamp(value, 0.0, 100.0));
++    }
++
++    void collect()
++    {
++        for (size_t i = 0; i < devices.size(); ++i) {
++            auto& dev = devices[i];
++            auto& gpu = gpus[offset + i];
++
++            const auto stats =
++                read_values(dev.path / "agx_stats");
++
++            const auto memory =
++                read_values(dev.path / "gpu_memory");
++
++            const auto now = Clock::now();
++
++            if (gpu.supported_functions.temp_info) {
++                const auto temperature =
++                    gpu_temperature();
++
++                if (temperature >= 0)
++                    gpu.temp.push_back(temperature);
++            }
++
++            if (gpu.supported_functions.gpu_utilization) {
++                auto& history =
++                    gpu.gpu_percent.at("gpu-totals");
++
++                if (stats.contains("busy_ns")) {
++                    const auto busy = stats.at("busy_ns");
++                    long long utilization = 0;
++
++                    if (dev.baseline &&
++                        busy >= dev.previous_busy) {
++
++                        const auto elapsed =
++                            std::chrono::duration_cast<
++                                std::chrono::nanoseconds>(
++                                    now - dev.previous_time
++                            ).count();
++
++                        if (elapsed > 0)
++                            utilization = percent(
++                                100.0 *
++                                (busy - dev.previous_busy)
++                                / elapsed);
++                    }
++
++                    history.push_back(utilization);
++
++                    dev.previous_busy = busy;
++                    dev.previous_time = now;
++                    dev.baseline = true;
++                } else {
++                    dev.baseline = false;
++                }
++            }
++
++            if (gpu.supported_functions.gpu_clock &&
++                stats.contains("requested_frequency_hz")) {
++
++                gpu.gpu_clock_speed =
++                    stats.at("requested_frequency_hz")
++                    / 1000000;
++            }
++
++            if (gpu.supported_functions.pwr_state &&
++                stats.contains("pstate")) {
++
++                gpu.pwr_state = stats.at("pstate");
++            }
++
++            if (gpu.supported_functions.pwr_usage &&
++                stats.contains("power_mw")) {
++
++                gpu.pwr_usage = stats.at("power_mw");
++
++                const auto previous_max =
++                    gpu.pwr_max_usage;
++
++                gpu.pwr_max_usage = std::max(
++                    gpu.pwr_max_usage, gpu.pwr_usage);
++
++                gpu_pwr_total_max +=
++                    gpu.pwr_max_usage - previous_max;
++
++                gpu.gpu_percent.at("gpu-pwr-totals")
++                    .push_back(
++                        gpu.pwr_max_usage > 0
++                        ? percent(
++                            100.0 * gpu.pwr_usage /
++                            gpu.pwr_max_usage)
++                        : 0);
++            }
++
++            if (gpu.supported_functions.mem_used &&
++                memory.contains("user_committed") &&
++                memory.contains("kernel_resident")) {
++
++                gpu.mem_used =
++                    memory.at("user_committed") +
++                    memory.at("kernel_resident");
++
++                if (gpu.supported_functions.mem_total &&
++                    memory.contains("limit") &&
++                    memory.at("limit") > 0) {
++
++                    gpu.mem_total = memory.at("limit");
++
++                    gpu.gpu_percent.at("gpu-vram-totals")
++                        .push_back(percent(
++                            100.0 * gpu.mem_used /
++                            gpu.mem_total));
++                }
++            }
++        }
++    }
++
++    bool init()
++    {
++        if (!devices.empty())
++            return true;
++
++        const std::filesystem::path root(
++            "/sys/class/drm");
++
++        std::error_code ec;
++
++        discover_temperatures();
++
++        offset = gpus.size();
++
++        for (auto it =
++                std::filesystem::directory_iterator(
++                    root, ec);
++             !ec && it !=
++                std::filesystem::directory_iterator();
++             it.increment(ec)) {
++
++            const auto name =
++                it->path().filename().string();
++
++            if (!name.starts_with("card") ||
++                name.size() <= 4 ||
++                !std::all_of(
++                    name.begin() + 4, name.end(),
++                    [](char c) {
++                        return c >= '0' && c <= '9';
++                    }))
++                continue;
++
++            std::error_code path_error;
++
++            const auto path =
++                std::filesystem::canonical(
++                    it->path() / "device", path_error);
++
++            if (path_error)
++                continue;
++
++            const auto stats =
++                read_values(path / "agx_stats");
++
++            if (!stats.contains("busy_ns"))
++                continue;
++
++            if (std::any_of(
++                    devices.begin(), devices.end(),
++                    [&](const Device& d) {
++                        return d.path == path;
++                    }))
++                continue;
++
++            const auto memory =
++                read_values(path / "gpu_memory");
++
++            const bool has_memory =
++                memory.contains("user_committed") &&
++                memory.contains("kernel_resident");
++
++            const bool has_limit =
++                has_memory &&
++                memory.contains("limit") &&
++                memory.at("limit") > 0;
++
++            devices.push_back(Device{.path = path});
++
++            gpus.emplace_back();
++            gpu_names.resize(gpus.size());
++
++            gpu_names.back() =
++                "Apple AGX (Shared RAM)";
++
++            auto& gpu = gpus.back();
++
++            gpu.supported_functions = {
++                .gpu_utilization = true,
++                .mem_utilization = false,
++                .gpu_clock =
++                    stats.contains("requested_frequency_hz"),
++                .mem_clock = false,
++                .pwr_usage = stats.contains("power_mw"),
++                .pwr_state = stats.contains("pstate"),
++                .temp_info = gpu_temperature() >= 0,
++                .mem_total = has_limit,
++                .mem_used = has_memory,
++                .pcie_txrx = false,
++                .encoder_utilization = false,
++                .decoder_utilization = false
++            };
++
++            gpu.pwr_max_usage = 0;
++
++            gpu.gpu_percent.at("gpu-totals")
++                .push_back(0);
++
++            gpu.gpu_percent.at("gpu-pwr-totals")
++                .push_back(0);
++
++            gpu.gpu_percent.at("gpu-vram-totals")
++                .push_back(0);
++
++            Logger::info(
++                "Apple AGX telemetry found at {}",
++                path.string());
++        }
++
++        collect();
++
++        return !devices.empty();
++    }
++}
+diff --git c/src/linux/btop_collect.cpp w/src/linux/btop_collect.cpp
+index fe4c8ba..0a2d169 100644
+--- c/src/linux/btop_collect.cpp
++++ w/src/linux/btop_collect.cpp
+@@ -1,3 +1,4 @@
++#include <limits>
+ /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
+ 
+    Licensed under the Apache License, Version 2.0 (the "License");
+@@ -16,6 +17,16 @@ indent = tab
+ tab-size = 4
+ */
+ 
++
++#include <algorithm>
++#include <charconv>
++#include <chrono>
++#include <cmath>
++#include <filesystem>
++#include <fstream>
++#include <sstream>
++#include <unordered_map>
++
+ #include <algorithm>
+ #include <charconv>
+ #include <cmath>
+@@ -174,6 +185,12 @@ namespace Cpu {
+ #if defined(GPU_SUPPORT)
+ 
+ namespace Gpu {
++
++    namespace AppleAgx {
++        bool init();
++        void collect();
++    }
++
+ 	vector<gpu_info> gpus;
+ 	//? NVIDIA data collection
+ 	namespace Nvml {
+@@ -405,7 +422,11 @@ namespace Shared {
+ 			Gpu::Intel::init();
+ 		}
+ 
+-		if (not Gpu::gpu_names.empty()) {
++		if (shown_gpus.contains("apple")) {
++            Gpu::AppleAgx::init();
++        }
++
++        if (not Gpu::gpu_names.empty()) {
+ 			for (auto const& [key, _] : Gpu::gpus[0].gpu_percent)
+ 				Cpu::available_fields.push_back(key);
+ 			for (auto const& [key, _] : Gpu::shared_gpu_percent)
+@@ -958,56 +979,77 @@ namespace Cpu {
+ 			else status = "discharging";
+ 		}
+ 
+-		//? Get seconds to empty
+-		if (not is_in(status, "charging", "full")) {
+-			if (b.use_energy_or_charge ) {
+-				if (not b.power_now.empty()) {
+-					try {
+-						seconds = abs(round(stod(readfile(b.energy_now, "0")) / stod(readfile(b.power_now, "1")) * 3600));
+-					}
+-					catch (const std::invalid_argument&) { }
+-					catch (const std::out_of_range&) { }
+-				}
+-				else if (not b.current_now.empty()) {
+-					try {
+-						seconds = abs(round(stod(readfile(b.charge_now, "0")) / stod(readfile(b.current_now, "1")) * 3600));
+-					}
+-					catch (const std::invalid_argument&) { }
+-					catch (const std::out_of_range&) { }
+-				}
+-			}
++		//? Calculate battery time only with valid readings.
++        auto estimate_seconds = [](double amount, double rate) -> long {
++            rate = std::abs(rate);
+ 
+-			if (seconds < 0 and fs::exists(b.base_dir / "time_to_empty")) {
+-				try {
+-					seconds = stoll(readfile(b.base_dir / "time_to_empty", "0")) * 60;
+-				}
+-				catch (const std::invalid_argument&) { }
+-				catch (const std::out_of_range&) { }
+-			}
+-		}
+-		//? Or get seconds to full
+-		else if(is_in(status, "charging")) {
+-			if (b.use_energy_or_charge ) {
+-				if (not b.power_now.empty()) {
+-					try {
+-						seconds = (round(stod(readfile(b.energy_full , "0")) - round(stod(readfile(b.energy_now, "0"))))
+-									/ abs(stod(readfile(b.power_now, "1"))) * 3600);
+-					}
+-					catch (const std::invalid_argument&) { }
+-					catch (const std::out_of_range&) { }
+-				}
+-				else if (not b.current_now.empty()) {
+-					try {
+-						seconds = (round(stod(readfile(b.charge_full , "0")) - stod(readfile(b.charge_now, "0")))
+-									/ std::abs(stod(readfile(b.current_now, "1"))) * 3600);
+-					}
+-					catch (const std::invalid_argument&) { }
+-					catch (const std::out_of_range&) { }
+-				}
+-			}
+-		}
++            if (!std::isfinite(amount) ||
++                !std::isfinite(rate) ||
++                amount < 0 || rate <= 0)
++                return -1;
+ 
+-		//? Get power draw
++            const double result =
++                std::round(amount / rate * 3600.0);
++
++            if (!std::isfinite(result) ||
++                result < 0 ||
++                result >= static_cast<double>(
++                    std::numeric_limits<long>::max()))
++                return -1;
++
++            return static_cast<long>(result);
++        };
++
++        if (status == "discharging" ||
++            status == "unknown" ||
++            status == "charging") {
++
++            const bool charging = status == "charging";
++
++            try {
++                if (b.use_energy_or_charge) {
++                    if (!b.power_now.empty()) {
++                        const double now =
++                            std::stod(readfile(b.energy_now, ""));
++
++                        const double amount = charging
++                            ? std::stod(readfile(b.energy_full, "")) - now
++                            : now;
++
++                        seconds = estimate_seconds(
++                            amount,
++                            std::stod(readfile(b.power_now, "")));
++                    }
++                    else if (!b.current_now.empty()) {
++                        const double now =
++                            std::stod(readfile(b.charge_now, ""));
++
++                        const double amount = charging
++                            ? std::stod(readfile(b.charge_full, "")) - now
++                            : now;
++
++                        seconds = estimate_seconds(
++                            amount,
++                            std::stod(readfile(b.current_now, "")));
++                    }
++                }
++            } catch (const std::exception&) {}
++
++            if (!charging && seconds < 0 &&
++                fs::exists(b.base_dir / "time_to_empty")) {
++                try {
++                    const long minutes = std::stol(
++                        readfile(b.base_dir / "time_to_empty", ""));
++
++                    if (minutes > 0 &&
++                        minutes <=
++                        std::numeric_limits<long>::max() / 60)
++                        seconds = minutes * 60;
++                } catch (const std::exception&) {}
++            }
++        }
++
++        //? Get power draw
+ 		if (b.use_power) {
+ 			if (not b.power_now.empty()) {
+ 				try {
+@@ -2211,6 +2253,8 @@ namespace Gpu {
+ 		template bool collect<1>(gpu_info*);
+ 	}
+ 
++	#include "apple_agx.inc"
++
+ 	//? Collect data from GPU-specific libraries
+ 	auto collect(bool no_update) -> vector<gpu_info>& {
+ 		if (Runner::stopping or (no_update and not gpus.empty())) return gpus;
+@@ -2223,6 +2267,8 @@ namespace Gpu {
+ 		Asysfs::collect<0>(gpus.data() + Nvml::device_count + Rsmi::device_count); // size = Asysfs::device_count
+ 		Intel::collect<0>(gpus.data() + Nvml::device_count + Rsmi::device_count + Asysfs::device_count); // size = Intel::device_count
+ 
++		AppleAgx::collect();
++
+ 		//* Calculate average usage
+ 		long long avg = 0;
+ 		long long mem_usage_total = 0;

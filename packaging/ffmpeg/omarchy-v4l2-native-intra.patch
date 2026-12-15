@@ -1,0 +1,404 @@
+--- a/libavcodec/v4l2_m2m_enc.c
++++ b/libavcodec/v4l2_m2m_enc.c
+@@ -24,6 +24,9 @@
+ #include <linux/videodev2.h>
+ #include <sys/ioctl.h>
+ #include <search.h>
++#include <poll.h>
++#include "libavutil/mem.h"
++#include "libavutil/time.h"
+ #include "encode.h"
+ #include "libavcodec/avcodec.h"
+ #include "libavutil/pixdesc.h"
+@@ -335,7 +338,7 @@
+     return ff_v4l2_context_enqueue_frame(output, frame);
+ }
+ 
+-static int v4l2_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
++static int v4l2_receive_packet_single(AVCodecContext *avctx, AVPacket *avpkt)
+ {
+     V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
+     V4L2Context *const capture = &s->capture;
+@@ -386,11 +389,10 @@
+     return ff_v4l2_context_dequeue_packet(capture, avpkt);
+ }
+ 
+-static av_cold int v4l2_encode_init(AVCodecContext *avctx)
++static av_cold int v4l2_encode_init_one(AVCodecContext *avctx, V4L2m2mPriv *priv)
+ {
+     V4L2Context *capture, *output;
+     V4L2m2mContext *s;
+-    V4L2m2mPriv *priv = avctx->priv_data;
+     enum AVPixelFormat pix_fmt_output;
+     uint32_t v4l2_fmt_output;
+     int ret;
+@@ -436,9 +438,261 @@
+     return v4l2_prepare_encoder(s);
+ }
+ 
++/* Apple intra-only scheduling: each submitted frame must yield exactly one
++ * key packet. Use a private timestamp token on each driver queue and restore
++ * the actual input timestamps at the public codec boundary. */
++#define APPLE_DUAL_WINDOW 8
++#define APPLE_DUAL_TIMEOUT_US 10000000
++
++typedef struct AppleDualMeta {
++    int64_t pts, duration;
++    void *opaque;
++    AVBufferRef *opaque_ref;
++} AppleDualMeta;
++
++typedef struct AppleDual {
++    V4L2m2mPriv second;
++    AVFrame *frame;
++    AVPacket *packet;
++    AppleDualMeta meta[APPLE_DUAL_WINDOW];
++    int64_t submitted, emitted;
++    int input_eof;
++} AppleDual;
++
++static V4L2m2mContext *apple_dual_lane(V4L2m2mPriv *priv, int64_t index)
++{
++    return index & 1 ? priv->apple_dual->second.context : priv->context;
++}
++
++static int apple_dual_card(V4L2m2mContext *s, const char *card)
++{
++    struct v4l2_capability cap = { 0 };
++    if (ioctl(s->fd, VIDIOC_QUERYCAP, &cap) < 0)
++        return AVERROR(errno);
++    return strcmp((const char *)cap.card, card) ? AVERROR(ENODEV) : 0;
++}
++
++static av_cold int v4l2_encode_init(AVCodecContext *avctx)
++{
++    V4L2m2mPriv *priv = avctx->priv_data;
++    AppleDual *d;
++    const char *card;
++    int ret, profile;
++    unsigned int tag;
++
++    if (priv->apple_engines < 2)
++        return v4l2_encode_init_one(avctx, priv);
++
++    card = avctx->codec_id == AV_CODEC_ID_PRORES ? "Apple ProRes encoder" :
++           avctx->codec_id == AV_CODEC_ID_MJPEG ? "Apple JPEG encoder" : NULL;
++    if (!card)
++        return AVERROR(EINVAL);
++
++    d = av_mallocz(sizeof(*d));
++    if (!d)
++        return AVERROR(ENOMEM);
++    priv->apple_dual = d;
++    d->frame = av_frame_alloc();
++    d->packet = av_packet_alloc();
++    if (!d->frame || !d->packet)
++        return AVERROR(ENOMEM);
++
++    ret = v4l2_encode_init_one(avctx, priv);
++    if (ret < 0)
++        return ret;
++    ret = apple_dual_card(priv->context, card);
++    if (ret < 0)
++        return ret;
++
++    profile = avctx->profile;
++    tag = avctx->codec_tag;
++    d->second.num_output_buffers = priv->num_output_buffers;
++    d->second.num_capture_buffers = priv->num_capture_buffers;
++    ret = v4l2_encode_init_one(avctx, &d->second);
++    if (ret < 0)
++        return ret;
++    ret = apple_dual_card(d->second.context, card);
++    if (ret < 0)
++        return ret;
++
++    if (!strcmp(priv->context->devname, d->second.context->devname) ||
++        profile != avctx->profile || tag != avctx->codec_tag) {
++        av_log(avctx, AV_LOG_ERROR, "Apple dual: incompatible hardware contexts\n");
++        return AVERROR(EINVAL);
++    }
++
++    priv->context->apple_dual_timestamp = 1;
++    d->second.context->apple_dual_timestamp = 1;
++    av_log(avctx, AV_LOG_INFO, "Apple dual: %s + %s (window %d)\n",
++           priv->context->devname, d->second.context->devname, APPLE_DUAL_WINDOW);
++    return 0;
++}
++
++static int apple_dual_submit(AVCodecContext *avctx, AppleDual *d,
++                             V4L2m2mContext *s)
++{
++    AppleDualMeta *m = &d->meta[d->submitted % APPLE_DUAL_WINDOW];
++    AVFrame *f = d->frame;
++    int64_t pts = f->pts;
++    AVBufferRef *opaque_ref = NULL;
++    int ret;
++
++    if (d->submitted == INT64_MAX)
++        return AVERROR(EOVERFLOW);
++    if ((avctx->flags & AV_CODEC_FLAG_COPY_OPAQUE) && f->opaque_ref) {
++        opaque_ref = av_buffer_ref(f->opaque_ref);
++        if (!opaque_ref)
++            return AVERROR(ENOMEM);
++    }
++    f->pts = d->submitted + 1;
++    ret = ff_v4l2_context_enqueue_frame(&s->output, f);
++    f->pts = pts;
++    if (ret < 0) {
++        av_buffer_unref(&opaque_ref);
++        return ret;
++    }
++
++    m->pts = pts;
++    m->duration = f->duration;
++    m->opaque = (avctx->flags & AV_CODEC_FLAG_COPY_OPAQUE) ? f->opaque : NULL;
++    m->opaque_ref = opaque_ref;
++    d->submitted++;
++    av_frame_unref(f);
++
++    if (!s->output.streamon) {
++        ret = ff_v4l2_context_set_status(&s->output, VIDIOC_STREAMON);
++        if (ret < 0)
++            return ret;
++    }
++    if (!s->capture.streamon) {
++        ret = ff_v4l2_context_set_status(&s->capture, VIDIOC_STREAMON);
++        if (ret < 0)
++            return ret;
++    }
++    return 0;
++}
++
++static int apple_dual_take(AVCodecContext *avctx, AVPacket *out, int wait)
++{
++    V4L2m2mPriv *priv = avctx->priv_data;
++    AppleDual *d = priv->apple_dual;
++    V4L2m2mContext *s = apple_dual_lane(priv, d->emitted);
++    AppleDualMeta *m = &d->meta[d->emitted % APPLE_DUAL_WINDOW];
++    AVPacket *p = d->packet;
++    int64_t deadline = av_gettime_relative() + APPLE_DUAL_TIMEOUT_US;
++    int ret;
++
++    for (;;) {
++        ret = ff_v4l2_context_dequeue_packet_timeout(&s->capture, p, 0);
++        if (ret != AVERROR(EAGAIN) || !wait)
++            break;
++        /* Do not wait on POLLOUT: it can stay asserted while the encoder
++         * is working, which would cause a busy loop. */
++        struct pollfd fd = { .fd = s->fd, .events = POLLIN | POLLRDNORM | POLLPRI };
++        int64_t left = deadline - av_gettime_relative();
++        if (left <= 0)
++            return AVERROR(ETIMEDOUT);
++        ret = poll(&fd, 1, (left + 999) / 1000);
++        if (ret < 0 && errno == EINTR)
++            continue;
++        if (ret < 0)
++            return AVERROR(errno);
++        if (!ret)
++            return AVERROR(ETIMEDOUT);
++        if (fd.revents & (POLLERR | POLLHUP | POLLNVAL))
++            return AVERROR(EIO);
++    }
++    if (ret == AVERROR_EOF) {
++        av_log(avctx, AV_LOG_ERROR, "Apple dual: premature hardware EOF\n");
++        return AVERROR_INVALIDDATA;
++    }
++    if (ret < 0)
++        return ret;
++    if (p->pts != d->emitted + 1 || p->size <= 0 ||
++        !(p->flags & AV_PKT_FLAG_KEY) || (p->flags & AV_PKT_FLAG_CORRUPT)) {
++        av_log(avctx, AV_LOG_ERROR,
++               "Apple dual: invalid packet token=%" PRId64 " expected=%" PRId64 "\n",
++               p->pts, d->emitted + 1);
++        ret = AVERROR_INVALIDDATA;
++        goto done;
++    }
++
++    /* Release the driver's capture buffer before handing the packet to
++     * the muxer. Holding hardware buffers here can deadlock the encoder. */
++    ret = av_new_packet(out, p->size);
++    if (ret < 0)
++        goto done;
++    memcpy(out->data, p->data, p->size);
++    ret = av_packet_copy_props(out, p);
++    if (ret < 0) {
++        av_packet_unref(out);
++        goto done;
++    }
++    out->pts = out->dts = m->pts;
++    out->duration = m->duration;
++    out->opaque = m->opaque;
++    av_buffer_unref(&out->opaque_ref);
++    out->opaque_ref = m->opaque_ref;
++    m->opaque_ref = NULL;
++    m->opaque = NULL;
++    d->emitted++;
++done:
++    av_packet_unref(p);
++    return ret;
++}
++
++static int v4l2_receive_packet(AVCodecContext *avctx, AVPacket *out)
++{
++    V4L2m2mPriv *priv = avctx->priv_data;
++    AppleDual *d = priv->apple_dual;
++    int ret, blocked = 0;
++    if (!d)
++        return v4l2_receive_packet_single(avctx, out);
++
++    if (!d->input_eof && d->submitted - d->emitted < APPLE_DUAL_WINDOW) {
++        if (!d->frame->buf[0]) {
++            ret = ff_encode_get_frame(avctx, d->frame);
++            if (ret == AVERROR_EOF)
++                d->input_eof = 1;
++            else if (ret < 0 && ret != AVERROR(EAGAIN))
++                return ret;
++        }
++        if (d->frame->buf[0]) {
++            ret = apple_dual_submit(avctx, d, apple_dual_lane(priv, d->submitted));
++            if (ret == AVERROR(EAGAIN))
++                blocked = 1;
++            else if (ret < 0)
++                return ret;
++        }
++    }
++    if (d->submitted != d->emitted)
++        return apple_dual_take(avctx, out, blocked || d->input_eof ||
++                               d->submitted - d->emitted >= APPLE_DUAL_WINDOW);
++    if (blocked)
++        return AVERROR(EIO);
++    /* Intra-only: every submitted frame is already accounted for. Do not
++     * issue a hardware STOP with frames outstanding (some drivers drop
++     * queued frames on STOP fallback). STREAMOFF occurs on codec close. */
++    if (d->input_eof) {
++        av_log(avctx, AV_LOG_DEBUG, "Apple dual: completed %" PRId64 " frames\n", d->emitted);
++        return AVERROR_EOF;
++    }
++    return AVERROR(EAGAIN);
++}
++
+ static av_cold int v4l2_encode_close(AVCodecContext *avctx)
+ {
+-    return ff_v4l2_m2m_codec_end(avctx->priv_data);
++    V4L2m2mPriv *priv = avctx->priv_data;
++    AppleDual *d = priv->apple_dual;
++    if (d) {
++        av_packet_free(&d->packet);
++        av_frame_free(&d->frame);
++        for (int i = 0; i < APPLE_DUAL_WINDOW; i++)
++            av_buffer_unref(&d->meta[i].opaque_ref);
++        ff_v4l2_m2m_codec_end(&d->second);
++        av_freep(&priv->apple_dual);
++    }
++    return ff_v4l2_m2m_codec_end(priv);
+ }
+ 
+ #define OFFSET(x) offsetof(V4L2m2mPriv, x)
+@@ -460,8 +714,19 @@
+     { NULL },
+ };
+ 
++#define APPLE_DUAL_OPT \
++    { "apple_engines", "Apple intra encoder engines (1 or 2)", \
++      OFFSET(apple_engines), AV_OPT_TYPE_INT, { .i64 = 1 }, 1, 2, FLAGS }
++
++static const AVOption mjpeg_options[] = {
++    V4L_M2M_CAPTURE_OPTS,
++    APPLE_DUAL_OPT,
++    { NULL },
++};
++
+ static const AVOption prores_options[] = {
+     V4L_M2M_CAPTURE_OPTS,
++    APPLE_DUAL_OPT,
+     FF_AVCTX_PROFILE_OPTION("proxy",    NULL, VIDEO, AV_PROFILE_PRORES_PROXY)
+     FF_AVCTX_PROFILE_OPTION("lt",       NULL, VIDEO, AV_PROFILE_PRORES_LT)
+     FF_AVCTX_PROFILE_OPTION("standard", NULL, VIDEO, AV_PROFILE_PRORES_STANDARD)
+@@ -512,4 +777,4 @@
+ M2MENC(hevc, "HEVC",  options,       AV_CODEC_ID_HEVC);
+ M2MENC(vp8,  "VP8",   options,       AV_CODEC_ID_VP8);
+ M2MENC(prores, "ProRes", prores_options, AV_CODEC_ID_PRORES);
+-M2MENC(mjpeg, "Motion JPEG", options, AV_CODEC_ID_MJPEG);
++M2MENC(mjpeg, "Motion JPEG", mjpeg_options, AV_CODEC_ID_MJPEG);
+--- a/libavcodec/v4l2_m2m.h
++++ b/libavcodec/v4l2_m2m.h
+@@ -43,6 +43,7 @@
+ typedef struct V4L2m2mContext {
+     char devname[PATH_MAX];
+     int fd;
++    int apple_dual_timestamp;
+ 
+     /* the codec context queues */
+     V4L2Context capture;
+@@ -75,6 +76,8 @@
+ 
+     int num_output_buffers;
+     int num_capture_buffers;
++    int apple_engines;
++    struct AppleDual *apple_dual;
+ } V4L2m2mPriv;
+ 
+ /**
+--- a/libavcodec/v4l2_context.c
++++ b/libavcodec/v4l2_context.c
+@@ -319,7 +319,7 @@
+         ret = poll(&pfd, 1, timeout);
+         if (ret > 0)
+             break;
+-        if (errno == EINTR)
++        if (ret < 0 && errno == EINTR)
+             continue;
+         return NULL;
+     }
+@@ -660,7 +660,7 @@
+     return ff_v4l2_buffer_buf_to_avframe(frame, avbuf);
+ }
+ 
+-int ff_v4l2_context_dequeue_packet(V4L2Context* ctx, AVPacket* pkt)
++int ff_v4l2_context_dequeue_packet_timeout(V4L2Context *ctx, AVPacket *pkt, int timeout)
+ {
+     V4L2Buffer *avbuf;
+ 
+@@ -669,7 +669,7 @@
+      *  1. encoded packet available
+      *  2. an input buffer ready to be dequeued
+      */
+-    avbuf = v4l2_dequeue_v4l2buf(ctx, -1);
++    avbuf = v4l2_dequeue_v4l2buf(ctx, timeout);
+     if (!avbuf) {
+         if (ctx->done)
+             return AVERROR_EOF;
+@@ -678,6 +678,11 @@
+     }
+ 
+     return ff_v4l2_buffer_buf_to_avpkt(pkt, avbuf);
++}
++
++int ff_v4l2_context_dequeue_packet(V4L2Context *ctx, AVPacket *pkt)
++{
++    return ff_v4l2_context_dequeue_packet_timeout(ctx, pkt, -1);
+ }
+ 
+ int ff_v4l2_context_get_format(V4L2Context* ctx, int probe)
+--- a/libavcodec/v4l2_buffers.c
++++ b/libavcodec/v4l2_buffers.c
+@@ -58,6 +58,8 @@
+ {
+     V4L2m2mContext *s = buf_to_m2mctx(avbuf);
+ 
++    if (s->apple_dual_timestamp)
++        return v4l2_timebase;
+     if (s->avctx->pkt_timebase.num)
+         return s->avctx->pkt_timebase;
+     return s->avctx->time_base;
+--- a/libavcodec/v4l2_context.h
++++ b/libavcodec/v4l2_context.h
+@@ -149,6 +149,7 @@
+  * @return 0 in case of success, AVERROR(EAGAIN) if no buffer was ready, another negative error in case of error.
+  */
+ int ff_v4l2_context_dequeue_packet(V4L2Context* ctx, AVPacket* pkt);
++int ff_v4l2_context_dequeue_packet_timeout(V4L2Context *ctx, AVPacket *pkt, int timeout);
+ 
+ /**
+  * Dequeues a buffer from a V4L2Context to an AVFrame.

@@ -1,0 +1,46 @@
+pkgname=btop
+pkgver=1.4.8
+pkgrel=1.4
+pkgdesc="Resource monitor with Apple AGX GPU support for Aurora Linux"
+arch=('aarch64')
+url="https://github.com/aristocratos/btop"
+license=('Apache-2.0')
+depends=('glibc' 'hicolor-icon-theme' 'libgcc' 'libstdc++')
+makedepends=('gcc' 'make' 'patch')
+optdepends=('rocm-smi-lib: AMD GPU support')
+options=('!debug' '!strip')
+
+source=(
+    'btop-source.tar.gz'
+    'btop-aurora.patch'
+    'btop-1.4.8-1.1-aarch64.pkg.tar.zst'
+)
+
+noextract=('btop-1.4.8-1.1-aarch64.pkg.tar.zst')
+
+prepare() {
+    cd "$srcdir/btop-1.4.8"
+    patch -Np1 -i "$srcdir/btop-aurora.patch"
+}
+
+build() {
+    cd "$srcdir/btop-1.4.8"
+    make -j10 GPU_SUPPORT=true INTEL_GPU_SUPPORT=true
+}
+
+package() {
+    bsdtar \
+        --exclude='.PKGINFO' \
+        --exclude='.BUILDINFO' \
+        --exclude='.MTREE' \
+        --exclude='.INSTALL' \
+        -xf "$srcdir/btop-1.4.8-1.1-aarch64.pkg.tar.zst" \
+        -C "$pkgdir"
+
+    install -Dm755 \
+        "$srcdir/btop-1.4.8/bin/btop" \
+        "$pkgdir/usr/bin/btop"
+}
+sha256sums=('67e07c21b770a6d884c5e50ba1d2cfc90732ea57459367d8732ec7ecbeb3be5f'
+            '1a39175cff5fec692ff841350a003e0ec61d99280b34e37efa21a0b19b62ab93'
+            '22aa898e0274a7a703733973239f6597f6700ace5671bead4c312ff6343dd3ca')

@@ -1,0 +1,322 @@
+# Maintainer: Maxime Gauduin <alucryd@archlinux.org>
+# Contributor: Bartłomiej Piotrowski <bpiotrowski@archlinux.org>
+# Contributor: Ionut Biru <ibiru@archlinux.org>
+# Contributor: Tom Newsom <Jeepster@gmx.co.uk>
+# Contributor: Paul Mattal <paul@archlinux.org>
+# Contributor: Caleb Maclennan <caleb@alerque.com>
+
+# ALARM: Kevin Mihelich <kevin@archlinuxarm.org>
+#  - set --enable-nvenc, --enable-nvdec for AArch64 only
+#  - remove optdepends on intel-media-sdk, onevpl-intel-gpu
+#  - remove depends on onevpl, remove --enable-libvpl
+#  - remove depends on vmaf, remove --enable-vmaf
+#  - remove depends on rav1e, remove --enable-librav1e
+#  - remove depends on svt-av1, remove --enable-libsvtav1
+#  - remove --enable-lto
+#
+# Arch Linux ARM's FFmpeg recipe (archlinuxarm/PKGBUILDs extra/ffmpeg at
+# 3ff0b16515b2662247daee60bd6dcb6ea9d2ed8e, 2:9.1-2) for aarch64 with the
+# Aurora V4L2 mem2mem ProRes decoder and encoder (prores_v4l2m2m, for the
+# ProRes engine of Apple silicon Macs) and the V4L2 buffer and raw format
+# fixes it needs; fedora-aurora's ffmpeg carries the same patches. V4L2
+# mem2mem is enabled explicitly, so configure fails instead of building
+# without it.
+# pkgrel 2.3 adds the local V4L2 Motion JPEG wrapper and P010 mapping.
+# It sorts above ALARM's 2 and [aurora] precedes [extra] in
+# pacman.conf, so pacman keeps this build even after ALARM rebuilds FFmpeg;
+# rebuild it here when ALARM moves (a new release or a library soname).
+# The source is the tag ALARM builds, pinned by its checksum; makepkg does
+# not verify the tag signature (?signed), as the builders have no keyring
+# for it.
+
+pkgname=ffmpeg
+pkgver=9.1
+pkgrel=2.6
+epoch=2
+pkgdesc='Complete solution to record, convert and stream audio and video'
+arch=(aarch64)
+url=https://ffmpeg.org
+license=(GPL-3.0-only)
+depends=(
+  alsa-lib
+  aom
+  bzip2
+  cairo
+  dav1d
+  fontconfig
+  freetype2
+  fribidi
+  glib2
+  glibc
+  gmp
+  gnutls
+  gsm
+  harfbuzz
+  jack
+  lame
+  lcms2
+  libass
+  libavc1394
+  libbluray
+  libbs2b
+  libdrm
+  libdvdnav
+  libdvdread
+  libgcc
+  libgl
+  libiec61883
+  libjxl
+  libmodplug
+  libopenmpt
+  libplacebo
+  libpulse
+  libraw1394
+  librist
+  librsvg
+  libsoxr
+  libssh
+  libtheora
+  libva
+  libvdpau
+  libvorbis
+  libvpx
+  libwebp
+  libx11
+  libxcb
+  libxext
+  libxml2
+  libxv
+  ocl-icd
+  opencore-amr
+  openjpeg2
+  opus
+  rubberband
+  sdl2
+  snappy
+  sndio
+  speex
+  srt
+  v4l-utils
+  vapoursynth
+  vid.stab
+  vulkan-icd-loader
+  x264
+  x265
+  xvidcore
+  xz
+  zeromq
+  zimg
+  zlib
+)
+makedepends=(
+  amf-headers
+  avisynthplus
+  clang
+  ffnvcodec-headers
+  frei0r-plugins
+  git
+  ladspa
+  mesa
+  nasm
+  opencl-headers
+  spirv-headers
+  vulkan-headers
+)
+optdepends=(
+  'avisynthplus: AviSynthPlus support'
+  'frei0r-plugins: Frei0r video effects support'
+  'ladspa: LADSPA filters'
+  'nvidia-utils: Nvidia NVDEC/NVENC support'
+)
+provides=(
+  libavcodec.so
+  libavdevice.so
+  libavfilter.so
+  libavformat.so
+  libavutil.so
+  libswresample.so
+  libswscale.so
+)
+source=(
+  git+https://git.ffmpeg.org/ffmpeg.git#tag=n${pkgver}
+  0001-Add-av_stream_get_first_dts-for-Chromium.patch
+  # Aurora: V4L2 mem2mem ProRes (prores_v4l2m2m) and the V4L2 fixes it needs
+  0001-avcodec-v4l2_buffers-use-the-driver-s-strides-for-si.patch
+  0002-avcodec-v4l2_context-pick-the-raw-V4L2-format-the-dr.patch
+  0003-avcodec-v4l2_m2m-add-ProRes-decoder-and-encoder.patch
+  0004-avcodec-v4l2_m2m-pass-ProRes-encoder-colour-tags.patch
+  # Aurora: late H.264/HEVC global headers for muxing, V4L2 early EOF and HEVC V4L2 color tags
+  ffmpeg-first-packet-headers.patch
+  ffmpeg-v4l2-early-eof.patch
+  ffmpeg-v4l2-output-color.patch
+  omarchy-v4l2-jpeg-p010.patch
+)
+b2sums=('e1aaa1362a3c5bdc4db84bae74d5df76c30f78cfe2be44bd210f0891deb5816a25be1fe9b2a945dfa46b7776d943a544930b3831fd2bc3505d8f69673ecd5349'
+        'e5f7b79f7731be9ee5a7280a9221fb531ac5a2d9820fc5870b68b0eabea667dfbe8f39f41c1e1763a4c84982896afaa54c81ff57847d203b70afafd726689e5d'
+        '42de05640ab20be1d00677d0f4c0f926d3af611131eb10dc041160c32224b05dd1c42ccc7ac28ff0e29921b32a4ad5f5ed69eced54c3f83531dbc643cafedbe8'
+        '53261ef3d469f6cfca2af1950efc3947c03bca6e772f882a64c4a5d67668773b204c14ccb580e1cfe04569f63c5ccaf42ce8a1645da8d7ee3db98929dbbfd6bf'
+        '2aebdc37b5634068cbb6e9d3b68aef15f5e44c53a1c767558fd86b33a7f78883ec559a1589d9a78190902c18b99908f21f4f5c5f073dc4caac3de183d65b89f0'
+        'cc36b21080ab5bb651c79838561b47a5a3f6b27950098650ba2fa1e7429eaa73a587597630460a500bb1c97e5b8cc6c24cb50d43b9bc4f414e51829d8c6afaab'
+        '6f5145a48aaf78e9e40cf9b292d4562ca44e712e2d511f02b093f68fe4a548e649da50cd044bf98c6efac0f028e98709d874bb5302cfb52597661191228851ec'
+        '79b629a022dc485f27745f67a777ea42c813d1efa66d46807500361a1777e94962ab41817c48b245633130e94bf404d718d950e6dd503073ce45a15e8c3b4fad'
+        '095d91e2569942796a9830d50837198f06790e0804e1d9c2cea6f371b6196587d0004c7b13a421591aa7d88109be0f05d734e7864b16aac6b9f625d11a5a5464'
+        '7af46fced463d15c00a2a6f8f74324c88a499a206f68ff76720c65b97fc5ee190941db4894b59c0b12ba8c5623c96854c3eb962d8fa853cbd911afcd021c5794')
+
+source+=(omarchy-v4l2-dual-engine.patch)
+b2sums+=(d95b7e630ff0d7e437ba407e37588ed5229c8183047b42ce0d5163fa9ebe4a76b38152fc4b9954e2cd618ff11aeb8ff29f0592d8961f283ae2c0e15ef4d68aec)
+
+source+=(omarchy-v4l2-native-intra.patch)
+b2sums+=(5251e7469f5187d6fdbfd4784d4e1d4fd81091c62c7dc8544c19f736455a02dff08ba88fe4eb53ee610bb7c18dae2e49ec915e5cf2fccbb024f0fd9eb636a473)
+source+=(omarchy-v4l2-prores-workers.patch)
+b2sums+=(0396c4488baf148ba951b2a1fb7afda400b9ff4bde9d814ab7148a6244c73fcd98c9b21ab5c5cae856ec379fbffe001e0eec66f78b50a0889e69bab46586dc32)
+source+=(omarchy-v4l2-mjpeg-capture-release.patch)
+b2sums+=(7eceeb8aeaad892d34bc2855e0b06ab62bca609a442ed0a9d81d9fe66d204a058be541b555a3646ad23c62f4a2ed3a378d943f55c980bfea5252dfd2840c5943)
+source+=(omarchy-v4l2-cached-capture.patch)
+b2sums+=(fd9e1dd5954660fca1edab01a2c73050584fdfb402e1f3c075a18caf95755704a443b368e7c1cdc87c4636e051912250a9802c8bb46e71b56a167428db0b2c17)
+source+=(omarchy-v4l2-prores-drain.patch)
+b2sums+=(190903dfaea2da2b0b6e6fa6f2aa1fddbe02435dbac0f3538d39602b4500dcf1730b15893361b02d345f9406d85a5198e583c00f93621ced5366a137c5f9cf34)
+source+=(omarchy-v4l2-prores-pipeline.patch)
+b2sums+=(a1035348334c3a0d15098999f4a8908557d6c9fe8ea7558a36c408c8859ffc5e24935c235159d1664a579ea0d53a41a8480a1c4255870fdfc8bd756dda78a166)
+
+source+=(omarchy-vaapi-p210-high422.patch)
+b2sums+=(b4ca66cd489a4af9311d3ff131d6cb20777480d86d0c575ff99d7dda4721b2cc4f4da8e72f9b2999d68426f910689283a2bd6e260e66e3b968e2c0df10168dba)
+source+=(omarchy-h264-high422-selection.patch)
+b2sums+=(a1dfef8b850aeedaa310601a120a47ea499e581268d69b8e2d0c2d4165d078b364b6f2bc535ec23f2bf6b65b3ea943f614327c3b6eccc24e982f8ce74973a88d)
+
+prepare() {
+  cd ffmpeg
+
+  # https://crbug.com/1251779
+  git apply -3 ../0001-Add-av_stream_get_first_dts-for-Chromium.patch
+
+  # Aurora: V4L2 mem2mem ProRes decoder and encoder (prores_v4l2m2m)
+  git apply -3 ../0001-avcodec-v4l2_buffers-use-the-driver-s-strides-for-si.patch
+  git apply -3 ../0002-avcodec-v4l2_context-pick-the-raw-V4L2-format-the-dr.patch
+  git apply -3 ../0003-avcodec-v4l2_m2m-add-ProRes-decoder-and-encoder.patch
+  git apply -3 ../0004-avcodec-v4l2_m2m-pass-ProRes-encoder-colour-tags.patch
+
+  # Aurora: late H.264/HEVC global headers, V4L2 early EOF and HEVC V4L2 color tags
+  git apply -3 ../ffmpeg-first-packet-headers.patch
+  git apply -3 ../ffmpeg-v4l2-early-eof.patch
+  git apply -3 ../ffmpeg-v4l2-output-color.patch
+  git apply -3 ../omarchy-v4l2-jpeg-p010.patch
+  git apply -3 ../omarchy-v4l2-dual-engine.patch
+  git apply -3 ../omarchy-v4l2-native-intra.patch
+  git apply -3 ../omarchy-v4l2-prores-workers.patch
+  git apply -3 ../omarchy-v4l2-mjpeg-capture-release.patch
+  git apply -3 ../omarchy-v4l2-cached-capture.patch
+  git apply -3 ../omarchy-v4l2-prores-drain.patch
+  git apply -3 ../omarchy-v4l2-prores-pipeline.patch
+  git apply -3 ../omarchy-vaapi-p210-high422.patch
+  git apply -3 ../omarchy-h264-high422-selection.patch
+}
+
+build() {
+  export PKG_CONFIG_PATH='/usr/lib/mbedtls2/pkgconfig'
+  cd ffmpeg
+  ./configure \
+    --prefix=/usr \
+    --disable-debug \
+    --disable-static \
+    --disable-stripping \
+    --enable-amf \
+    --enable-avisynth \
+    --enable-cuda-llvm \
+    --enable-fontconfig \
+    --enable-frei0r \
+    --enable-gmp \
+    --enable-gnutls \
+    --enable-gpl \
+    --enable-ladspa \
+    --enable-libaom \
+    --enable-libass \
+    --enable-libbluray \
+    --enable-libbs2b \
+    --enable-libdav1d \
+    --enable-libdrm \
+    --enable-libdvdnav \
+    --enable-libdvdread \
+    --enable-libfreetype \
+    --enable-lcms2 \
+    --enable-libfribidi \
+    --enable-libgsm \
+    --enable-libharfbuzz \
+    --enable-libiec61883 \
+    --enable-libjack \
+    --enable-libjxl \
+    --enable-libmodplug \
+    --enable-libmp3lame \
+    --enable-libopencore_amrnb \
+    --enable-libopencore_amrwb \
+    --enable-libopenjpeg \
+    --enable-libopenmpt \
+    --enable-libopus \
+    --enable-libplacebo \
+    --enable-libpulse \
+    --enable-librsvg \
+    --enable-librubberband \
+    --enable-libsnappy \
+    --enable-libsoxr \
+    --enable-libspeex \
+    --enable-libsrt \
+    --enable-libssh \
+    --enable-libtheora \
+    --enable-librist \
+    --enable-libv4l2 \
+    --enable-libvidstab \
+    --enable-libvorbis \
+    --enable-libvpx \
+    --enable-libwebp \
+    --enable-libx264 \
+    --enable-libx265 \
+    --enable-libxcb \
+    --enable-libxml2 \
+    --enable-libxvid \
+    --enable-libzimg \
+    --enable-libzmq \
+    $([[ $CARCH == aarch64 ]] && echo "--enable-nvdec --enable-nvenc") \
+    --enable-opencl \
+    --enable-shared \
+    --enable-v4l2-m2m \
+    --enable-vapoursynth \
+    --enable-version3 \
+    --enable-vulkan \
+    --disable-decoder=magicyuv # pixelsmash
+  make
+  make tools/qt-faststart
+  make doc/ff{mpeg,play}.1
+}
+
+package() {
+  depends+=(
+    libass.so
+#   libbluray.so
+    libbs2b.so
+    libdav1d.so
+    libfreetype.so
+    libharfbuzz.so
+#   libjxl.so
+    libopenmpt.so
+#    libplacebo.so
+    librsvg-2.so
+    librubberband.so
+    libva.so
+    libva-drm.so
+    libva-x11.so
+    libvidstab.so
+    libvorbisenc.so
+    libvorbis.so
+    libvpx.so
+    libx264.so
+#   libx265.so
+    libxvidcore.so
+    libzimg.so
+#   librist.so
+    libzmq.so
+  )
+
+  make DESTDIR="${pkgdir}" -C ffmpeg install install-man
+  install -Dm 755 ffmpeg/tools/qt-faststart "${pkgdir}"/usr/bin/
+}
+
+# vim: ts=2 sw=2 et:

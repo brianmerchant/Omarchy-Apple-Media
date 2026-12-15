@@ -1,0 +1,17 @@
+--- a/libavcodec/h264_slice.c
++++ b/libavcodec/h264_slice.c
+@@ -841,9 +841,12 @@
+                 *fmt++ = AV_PIX_FMT_GBRP10;
+             } else
+                 *fmt++ = AV_PIX_FMT_YUV444P10;
+-        } else if (CHROMA422(h))
++        } else if (CHROMA422(h)) {
++#if CONFIG_H264_VAAPI_HWACCEL
++            *fmt++ = AV_PIX_FMT_VAAPI;
++#endif
+             *fmt++ = AV_PIX_FMT_YUV422P10;
+-        else {
++        } else {
+ #if CONFIG_H264_VAAPI_HWACCEL
+             // Just add as candidate. Whether VAProfileH264High10 usable or
+             // not is decided by vaapi_decode_make_config() defined in FFmpeg

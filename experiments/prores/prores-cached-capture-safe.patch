@@ -1,0 +1,83 @@
+--- a/drivers/media/platform/apple/prores/apple-prores-drv.c
++++ b/drivers/media/platform/apple/prores/apple-prores-drv.c
+@@ -1507,6 +1507,36 @@
+ }
+ 
+ /*
++ * Cached encoder capture buffers require explicit ownership transfers
++ * for the CPU accesses performed outside the normal vb2 lifecycle.
++ */
++static bool apr_cached_capture(struct vb2_buffer *vb)
++{
++	return vb->vb2_queue->memory == VB2_MEMORY_MMAP &&
++	       vb->vb2_queue->non_coherent_mem &&
++	       !V4L2_TYPE_IS_OUTPUT(vb->type);
++}
++
++static void apr_capture_for_cpu(struct vb2_buffer *vb)
++{
++	if (!apr_cached_capture(vb))
++		return;
++
++	vb->skip_cache_sync_on_prepare = 0;
++	vb->skip_cache_sync_on_finish = 0;
++	vb2_dma_contig_memops.finish(vb->planes[0].mem_priv);
++}
++
++static void apr_capture_for_device(struct vb2_buffer *vb)
++{
++	if (!apr_cached_capture(vb))
++		return;
++
++	vb->skip_cache_sync_on_prepare = 0;
++	vb2_dma_contig_memops.prepare(vb->planes[0].mem_priv);
++}
++
++/*
+  * Give a job's buffers back to vb2. Safe in interrupt context. Not inlined,
+  * so ftrace can time completions against apr_device_run and apr_irq.
+  */
+@@ -1523,6 +1553,7 @@
+ 
+ 		/* The engine wrote the frame through the DART; see it now. */
+ 		dma_rmb();
++		apr_capture_for_cpu(&dst->vb2_buf);
+ 		err = out ? apr_check_output(out, vb2_plane_size(&dst->vb2_buf, 0),
+ 					     &bytes) : -EIO;
+ 		if (err)
+@@ -1962,8 +1993,11 @@
+ 		out = vb2_plane_vaddr(&dst->vb2_buf, 0);
+ 		if (!out)
+ 			ret = -EINVAL;
+-		else
++		else {
++			apr_capture_for_cpu(&dst->vb2_buf);
+ 			memset(out, 0, 8);
++			apr_capture_for_device(&dst->vb2_buf);
++		}
+ 	}
+ 	if (ret) {
+ 		apr_finish_job(apr, ctx, ret);
+@@ -2535,6 +2569,10 @@
+ 			vb2_set_plane_payload(vb, 0, size);
+ 		}
+ 	} else {
++		if (!ctx->decode && apr_cached_capture(vb)) {
++			vb->skip_cache_sync_on_prepare = 0;
++			vb->skip_cache_sync_on_finish = 0;
++		}
+ 		vb2_set_plane_payload(vb, 0, 0);
+ 	}
+ 	return 0;
+@@ -2692,6 +2730,11 @@
+ 	dst->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
+ 	dst->ops = &apr_qops;
+ 	dst->mem_ops = &vb2_dma_contig_memops;
++	if (!ctx->decode) {
++		dst->allow_cache_hints = 1;
++		/* CPU writes the marker; hardware writes the frame. */
++		dst->bidirectional = 1;
++	}
+ 	dst->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+ 	dst->lock = &ctx->apr->vdev_lock;
+ 	dst->dev = ctx->apr->dev;

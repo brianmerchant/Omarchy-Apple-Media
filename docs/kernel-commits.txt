@@ -1,0 +1,9 @@
+65b923cd0bd0bed4a8da4a0078ebaac7f0059713 drm/apple: give external displays a DDC I2C adapter
+b2bf377470b42bc1e5ca374b173e5daab6cfd849 drm/apple: ddc: read the EDID the way i2c-dev users do
+4d0143685049611d53e5ba42947ce6fc033f98ec drm/apple: ddc: take i2c-dev's DMA-safe transfers
+e51a329a83b78fc70badcbfbd38d624e82541404 drm/apple: ddc: never write into the EDID EEPROM
+f1ea75784c4d0fd3ebf7ec2abe5975f933a4077f Backport Aurora media support to the Omarchy DDC kernel
+56535e4f079f5b6f90939c1b85f693c63917adc8 media: apple: avd: hevc: experimental 8-bit 4:4:4 decoding into NV24
+6c59baac7534139aab242f0e39cfb4757636dea2 media: apple: avd: hevc: exp444 production layout, FIFO probe and limits
+9cec3b88abba8852721d73cd8e103ad75edcffd3 Enable HEVC 444 by default and fix AVE1 performance
+eca8056e8a78978193a197bb995d86b31b1ff362 media: apple: avd: experimental P210 decoding support

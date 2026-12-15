@@ -1,0 +1,360 @@
+diff --git a/libavcodec/v4l2_m2m_enc.c b/libavcodec/v4l2_m2m_enc.c
+index c858234..5f310f5 100644
+--- a/libavcodec/v4l2_m2m_enc.c
++++ b/libavcodec/v4l2_m2m_enc.c
+@@ -25,6 +25,7 @@
+ #include <sys/ioctl.h>
+ #include <search.h>
+ #include <poll.h>
++#include <pthread.h>
+ #include "libavutil/mem.h"
+ #include "libavutil/time.h"
+ #include "encode.h"
+@@ -457,6 +458,7 @@ typedef struct AppleDual {
+     AppleDualMeta meta[APPLE_DUAL_WINDOW];
+     int64_t submitted, emitted;
+     int input_eof;
++    struct AppleProres *prores;
+ } AppleDual;
+ 
+ static V4L2m2mContext *apple_dual_lane(V4L2m2mPriv *priv, int64_t index)
+@@ -472,6 +474,313 @@ static int apple_dual_card(V4L2m2mContext *s, const char *card)
+     return strcmp((const char *)cap.card, card) ? AVERROR(ENODEV) : 0;
+ }
+ 
++/* ProRes capture buffers are expensive to read on this platform. Give each
++ * lane exclusive ownership of its V4L2 context, including the packet copy.
++ * The public codec thread only moves frame/packet references. */
++enum AppleProresSlotState {
++    APPLE_PRORES_EMPTY, APPLE_PRORES_QUEUED,
++    APPLE_PRORES_WORKING, APPLE_PRORES_READY,
++};
++
++typedef struct AppleProresSlot {
++    AVFrame *frame;
++    AVPacket *packet;
++    enum AppleProresSlotState state;
++} AppleProresSlot;
++
++typedef struct AppleProresWorker {
++    struct AppleProres *pool;
++    V4L2m2mContext *ctx;
++    AVPacket *capture;
++    pthread_t thread;
++    int started, id;
++    int64_t frames, submit_us, wait_us, copy_us;
++} AppleProresWorker;
++
++typedef struct AppleProres {
++    pthread_mutex_t lock;
++    pthread_cond_t ready;
++    int lock_init, cond_init, stop, error;
++    AppleProresSlot slots[APPLE_DUAL_WINDOW];
++    AppleProresWorker workers[2];
++} AppleProres;
++
++static int apple_prores_wait(AppleProresWorker *w, short events,
++                             int64_t deadline)
++{
++    AppleProres *p = w->pool;
++    for (;;) {
++        struct pollfd fd = { .fd = w->ctx->fd, .events = events };
++        int64_t left = deadline - av_gettime_relative();
++        int ret, stop;
++
++        pthread_mutex_lock(&p->lock);
++        stop = p->stop || p->error;
++        pthread_mutex_unlock(&p->lock);
++        if (stop)
++            return AVERROR_EXIT;
++        if (left <= 0)
++            return AVERROR(ETIMEDOUT);
++        ret = poll(&fd, 1, FFMIN((left + 999) / 1000, 100));
++        if (ret < 0 && errno == EINTR)
++            continue;
++        if (ret < 0)
++            return AVERROR(errno);
++        if (!ret)
++            continue;
++        if (fd.revents & (POLLERR | POLLHUP | POLLNVAL))
++            return AVERROR(EIO);
++        if (fd.revents & events)
++            return 0;
++    }
++}
++
++static int apple_prores_encode(AppleProresWorker *w, AppleProresSlot *slot,
++                               int64_t index)
++{
++    V4L2m2mContext *s = w->ctx;
++    AVFrame *f = slot->frame;
++    AVPacket *in = w->capture, *out = slot->packet;
++    int64_t start = av_gettime_relative();
++    int64_t deadline = start + APPLE_DUAL_TIMEOUT_US;
++    int64_t pts = f->pts;
++    int ret;
++
++    f->pts = index + 1;
++    while ((ret = ff_v4l2_context_enqueue_frame(&s->output, f)) == AVERROR(EAGAIN)) {
++        ret = apple_prores_wait(w, POLLOUT | POLLWRNORM, deadline);
++        if (ret < 0)
++            break;
++    }
++    f->pts = pts;
++    if (ret < 0)
++        return ret;
++    if (!s->output.streamon) {
++        ret = ff_v4l2_context_set_status(&s->output, VIDIOC_STREAMON);
++        if (ret < 0)
++            return ret;
++    }
++    if (!s->capture.streamon) {
++        ret = ff_v4l2_context_set_status(&s->capture, VIDIOC_STREAMON);
++        if (ret < 0)
++            return ret;
++    }
++    w->submit_us += av_gettime_relative() - start;
++    start = av_gettime_relative();
++    deadline = start + APPLE_DUAL_TIMEOUT_US;
++    for (;;) {
++        ret = ff_v4l2_context_dequeue_packet_timeout(&s->capture, in, 0);
++        if (ret != AVERROR(EAGAIN))
++            break;
++        ret = apple_prores_wait(w, POLLIN | POLLRDNORM | POLLPRI, deadline);
++        if (ret < 0)
++            return ret;
++    }
++    w->wait_us += av_gettime_relative() - start;
++    if (ret < 0)
++        return ret == AVERROR_EOF ? AVERROR_INVALIDDATA : ret;
++    if (in->pts != index + 1 || in->size <= 0 ||
++        !(in->flags & AV_PKT_FLAG_KEY) || (in->flags & AV_PKT_FLAG_CORRUPT)) {
++        av_log(s->avctx, AV_LOG_ERROR,
++               "Apple ProRes worker %d: invalid packet token=%" PRId64 " expected=%" PRId64 "\n",
++               w->id, in->pts, index + 1);
++        ret = AVERROR_INVALIDDATA;
++        goto done;
++    }
++    start = av_gettime_relative();
++    ret = av_new_packet(out, in->size);
++    if (ret < 0)
++        goto done;
++    memcpy(out->data, in->data, in->size);
++    ret = av_packet_copy_props(out, in);
++    if (ret < 0)
++        goto done;
++    out->pts = out->dts = pts;
++    out->duration = f->duration;
++    if (s->avctx->flags & AV_CODEC_FLAG_COPY_OPAQUE) {
++        out->opaque = f->opaque;
++        av_buffer_unref(&out->opaque_ref);
++        if (f->opaque_ref) {
++            out->opaque_ref = av_buffer_ref(f->opaque_ref);
++            if (!out->opaque_ref) {
++                ret = AVERROR(ENOMEM);
++                goto done;
++            }
++        }
++    }
++    w->copy_us += av_gettime_relative() - start;
++    w->frames++;
++done:
++    av_packet_unref(in);
++    if (ret < 0)
++        av_packet_unref(out);
++    return ret;
++}
++
++static void *apple_prores_worker(void *opaque)
++{
++    AppleProresWorker *w = opaque;
++    AppleProres *p = w->pool;
++    int64_t index = w->id;
++
++    for (;;) {
++        AppleProresSlot *slot = &p->slots[index % APPLE_DUAL_WINDOW];
++        int ret;
++
++        pthread_mutex_lock(&p->lock);
++        while (!p->stop && !p->error && slot->state != APPLE_PRORES_QUEUED)
++            pthread_cond_wait(&p->ready, &p->lock);
++        if (p->stop || p->error) {
++            pthread_mutex_unlock(&p->lock);
++            break;
++        }
++        slot->state = APPLE_PRORES_WORKING;
++        pthread_mutex_unlock(&p->lock);
++
++        ret = apple_prores_encode(w, slot, index);
++        av_frame_unref(slot->frame);
++
++        pthread_mutex_lock(&p->lock);
++        if (ret < 0) {
++            if (!p->error && !p->stop)
++                p->error = ret;
++        } else {
++            slot->state = APPLE_PRORES_READY;
++        }
++        pthread_cond_broadcast(&p->ready);
++        pthread_mutex_unlock(&p->lock);
++        if (ret < 0 || index > INT64_MAX - 2)
++            break;
++        index += 2;
++    }
++    return NULL;
++}
++
++static av_cold void apple_prores_close(AppleDual *d, AVCodecContext *avctx)
++{
++    AppleProres *p = d->prores;
++    if (!p)
++        return;
++    if (p->lock_init) {
++        pthread_mutex_lock(&p->lock);
++        p->stop = 1;
++        if (p->cond_init)
++            pthread_cond_broadcast(&p->ready);
++        pthread_mutex_unlock(&p->lock);
++    }
++    for (int i = 0; i < 2; i++) {
++        AppleProresWorker *w = &p->workers[i];
++        if (w->started) {
++            pthread_join(w->thread, NULL);
++            av_log(avctx, AV_LOG_INFO,
++                   "Apple ProRes worker %d: frames=%" PRId64 " submit=%.3fs wait=%.3fs copy=%.3fs\n",
++                   i, w->frames, w->submit_us / 1000000.0,
++                   w->wait_us / 1000000.0, w->copy_us / 1000000.0);
++        }
++        av_packet_free(&w->capture);
++    }
++    for (int i = 0; i < APPLE_DUAL_WINDOW; i++) {
++        av_frame_free(&p->slots[i].frame);
++        av_packet_free(&p->slots[i].packet);
++    }
++    if (p->cond_init)
++        pthread_cond_destroy(&p->ready);
++    if (p->lock_init)
++        pthread_mutex_destroy(&p->lock);
++    av_freep(&d->prores);
++}
++
++static av_cold int apple_prores_init(AVCodecContext *avctx, AppleDual *d)
++{
++    V4L2m2mPriv *priv = avctx->priv_data;
++    AppleProres *p = av_mallocz(sizeof(*p));
++    int ret;
++    if (!p)
++        return AVERROR(ENOMEM);
++    d->prores = p;
++    ret = pthread_mutex_init(&p->lock, NULL);
++    if (ret)
++        return AVERROR(ret);
++    p->lock_init = 1;
++    ret = pthread_cond_init(&p->ready, NULL);
++    if (ret)
++        return AVERROR(ret);
++    p->cond_init = 1;
++    for (int i = 0; i < APPLE_DUAL_WINDOW; i++) {
++        p->slots[i].frame = av_frame_alloc();
++        p->slots[i].packet = av_packet_alloc();
++        if (!p->slots[i].frame || !p->slots[i].packet)
++            return AVERROR(ENOMEM);
++    }
++    for (int i = 0; i < 2; i++) {
++        AppleProresWorker *w = &p->workers[i];
++        w->pool = p;
++        w->id = i;
++        w->ctx = apple_dual_lane(priv, i);
++        w->capture = av_packet_alloc();
++        if (!w->capture)
++            return AVERROR(ENOMEM);
++        ret = pthread_create(&w->thread, NULL, apple_prores_worker, w);
++        if (ret)
++            return AVERROR(ret);
++        w->started = 1;
++    }
++    av_log(avctx, AV_LOG_INFO, "Apple ProRes: two independent workers enabled\n");
++    return 0;
++}
++
++static int apple_prores_receive(AVCodecContext *avctx, AppleDual *d,
++                                AVPacket *out)
++{
++    AppleProres *p = d->prores;
++    AppleProresSlot *slot;
++    int ret = AVERROR(EAGAIN);
++
++    pthread_mutex_lock(&p->lock);
++    if (p->error) {
++        ret = p->error;
++        goto done;
++    }
++    if (!d->input_eof && d->submitted - d->emitted < APPLE_DUAL_WINDOW) {
++        slot = &p->slots[d->submitted % APPLE_DUAL_WINDOW];
++        if (slot->state != APPLE_PRORES_EMPTY || d->submitted == INT64_MAX) {
++            ret = AVERROR(EINVAL);
++            goto done;
++        }
++        ret = ff_encode_get_frame(avctx, slot->frame);
++        if (ret == AVERROR_EOF) {
++            d->input_eof = 1;
++        } else if (ret >= 0) {
++            slot->state = APPLE_PRORES_QUEUED;
++            d->submitted++;
++            pthread_cond_broadcast(&p->ready);
++        } else if (ret != AVERROR(EAGAIN)) {
++            goto done;
++        }
++    }
++    if (d->submitted == d->emitted) {
++        ret = d->input_eof ? AVERROR_EOF : AVERROR(EAGAIN);
++        goto done;
++    }
++    slot = &p->slots[d->emitted % APPLE_DUAL_WINDOW];
++    while (slot->state != APPLE_PRORES_READY && !p->error &&
++           (d->input_eof || d->submitted - d->emitted >= APPLE_DUAL_WINDOW))
++        pthread_cond_wait(&p->ready, &p->lock);
++    if (p->error) {
++        ret = p->error;
++    } else if (slot->state == APPLE_PRORES_READY) {
++        av_packet_move_ref(out, slot->packet);
++        slot->state = APPLE_PRORES_EMPTY;
++        d->emitted++;
++        ret = 0;
++    } else {
++        ret = AVERROR(EAGAIN);
++    }
++done:
++    pthread_mutex_unlock(&p->lock);
++    return ret;
++}
++
+ static av_cold int v4l2_encode_init(AVCodecContext *avctx)
+ {
+     V4L2m2mPriv *priv = avctx->priv_data;
+@@ -525,6 +834,8 @@ static av_cold int v4l2_encode_init(AVCodecContext *avctx)
+     d->second.context->apple_dual_timestamp = 1;
+     av_log(avctx, AV_LOG_INFO, "Apple dual: %s + %s (window %d)\n",
+            priv->context->devname, d->second.context->devname, APPLE_DUAL_WINDOW);
++    if (avctx->codec_id == AV_CODEC_ID_PRORES)
++        return apple_prores_init(avctx, d);
+     return 0;
+ }
+ 
+@@ -648,6 +959,8 @@ static int v4l2_receive_packet(AVCodecContext *avctx, AVPacket *out)
+     int ret, blocked = 0;
+     if (!d)
+         return v4l2_receive_packet_single(avctx, out);
++    if (d->prores)
++        return apple_prores_receive(avctx, d, out);
+ 
+     if (!d->input_eof && d->submitted - d->emitted < APPLE_DUAL_WINDOW) {
+         if (!d->frame->buf[0]) {
+@@ -685,6 +998,7 @@ static av_cold int v4l2_encode_close(AVCodecContext *avctx)
+     V4L2m2mPriv *priv = avctx->priv_data;
+     AppleDual *d = priv->apple_dual;
+     if (d) {
++        apple_prores_close(d, avctx);
+         av_packet_free(&d->packet);
+         av_frame_free(&d->frame);
+         for (int i = 0; i < APPLE_DUAL_WINDOW; i++)

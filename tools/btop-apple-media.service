@@ -1,0 +1,19 @@
+[Unit]
+Description=Apple Media Engine Telemetry
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python -u /usr/local/libexec/btop-apple-media-monitor.py --seconds 0 --publish
+RuntimeDirectory=btop-apple-media
+RuntimeDirectoryMode=0755
+UMask=0022
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=full
+PrivateTmp=yes
+StandardOutput=null
+StandardError=journal
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

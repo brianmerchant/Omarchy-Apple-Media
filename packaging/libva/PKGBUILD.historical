@@ -1,0 +1,23 @@
+pkgname=libva-v4l2_request-avd
+pkgver=1.3.r11.r169.gc653eaa
+pkgrel=2.1
+pkgdesc="Apple Video Decoder VA-API driver with HEVC 444 support"
+arch=(aarch64)
+url="https://github.com/omacom/libva-v4l2_request"
+license=(GPL-3.0-or-later)
+depends=(glibc libgcc "libva>=2.24" "libva<3")
+provides=(libva-v4l2_request)
+conflicts=(libva-v4l2_request)
+options=(!strip !debug)
+install=upstream.install
+source=(stock.pkg.tar.zst patched-driver.so upstream.install)
+noextract=(stock.pkg.tar.zst)
+
+package() {
+    bsdtar -xf "$srcdir/stock.pkg.tar.zst" -C "$pkgdir" usr
+    install -m755 "$srcdir/patched-driver.so" \
+        "$pkgdir/usr/lib/dri/v4l2_request_drv_video.so"
+}
+sha256sums=('24292a84a7041a0e1520cb71c141dc375973b0a097fa4cf11896dbecda9804e2'
+            'a7192ee55b4d2ddd209847b166e363e783eb99e1087a743f839d58621263ebde'
+            '1dd7826c9f433628c6f75901a4ebe47a3b98b156697a1ccb42caae42337d5d61')

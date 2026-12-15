@@ -1,25 +1,7 @@
 # Contributors
 
-## Project maintainer
-
-- **Brian Merchant** — project direction, Apple Silicon hardware testing,
-  validation and release approval.
-
-## AI-assisted contributors
-
-- **OpenAI Codex** — AI-assisted development contributor.
-- **OpenAI ChatGPT** — development guidance, implementation assistance,
-  validation scripts and technical documentation.
-
-Specific contributions are documented in applicable commits
-and development notes.
-
-## Planned future collaboration
-
-- Claude (Anthropic)
-- Google Antigravity
-
-Actual future contributions will be credited when completed.
+Maintained by Brian Merchant. Contributions are recorded in the Git commit
+history and on the [GitHub contributors page](https://github.com/brianmerchant/Omarchy-Apple-Media/graphs/contributors).
 
 ## Upstream contributors
 
